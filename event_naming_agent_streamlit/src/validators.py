@@ -69,7 +69,14 @@ def _existing_event_names(catalog: pd.DataFrame) -> set[str]:
 def validate_agent_result(result: AgentResponse, catalog: pd.DataFrame) -> AgentResponse:
     existing = _existing_event_names(catalog)
     seen: set[str] = set()
-    next_risk = max((risk.number for risk in result.risks), default=0) + 1
+    unique_risks: dict[tuple[str, str], RiskDraft] = {}
+    for risk in result.risks:
+        key = (risk.requirement_id.strip(), " ".join(risk.problem.casefold().split()).rstrip(".?"))
+        unique_risks.setdefault(key, risk)
+    result.risks = list(unique_risks.values())
+    for number, risk in enumerate(result.risks, 1):
+        risk.number = number
+    next_risk = len(result.risks) + 1
 
     def add_risk(req_id: str, kind: str, problem: str, suggestion: str = "") -> None:
         nonlocal next_risk
@@ -107,15 +114,20 @@ def validate_agent_result(result: AgentResponse, catalog: pd.DataFrame) -> Agent
         sensitive = find_sensitive_references(event.event_name + " " + event.dimensions)
         if sensitive:
             problems.append("Обнаружены запрещённые чувствительные поля: " + ", ".join(sensitive))
-        if event.event_name in existing or event.event_name in seen:
-            problems.append("Возможный дубль Event name")
-            add_risk(event.requirement_id, "Возможный дубль", f"Событие {event.event_name} уже встречается в каталоге или текущем результате.")
+        is_duplicate = bool(event.event_name) and (event.event_name in existing or event.event_name in seen)
+        if is_duplicate:
+            add_risk(
+                event.requirement_id, "Возможный дубль",
+                f"Использовать существующее событие {event.event_name} или уточнить, чем отличается новое?",
+            )
         seen.add(event.event_name)
         if not event.trigger.strip():
             problems.append("Не указан конкретный Trigger")
         if problems:
             event.check = "Требует согласования: " + "; ".join(dict.fromkeys(problems))
             add_risk(event.requirement_id, "Расхождение с регламентом", "; ".join(dict.fromkeys(problems)), event.comment)
+        elif is_duplicate:
+            event.check = "Требует согласования: возможный дубль события"
         elif event.check.strip().upper() == "OK":
             event.check = "OK"
         else:

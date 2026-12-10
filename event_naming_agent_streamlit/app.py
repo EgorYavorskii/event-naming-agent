@@ -61,15 +61,12 @@ if "regulation_editor" not in st.session_state:
 
 
 st.title("Агент нейминга продуктовых событий")
-st.caption("Черновая разметка по БТ и регламенту · результат требует проверки системного аналитика")
-st.warning("Используйте только синтетические или обезличенные учебные данные. Приложение ничего не отправляет в Jira и не согласовывает события автоматически.")
+st.caption("Загрузите требования к фиче, чтобы получить черновик трекинг-плана в Excel.")
+st.warning("Загружайте только учебные или обезличенные документы.")
 image_description = ""
 
+model = secret("OPENROUTER_MODEL", "openrouter/free")
 with st.sidebar:
-    st.subheader("О прототипе")
-    st.markdown("**Результат:** XLSX с листами `Events` и `Риски`.\n\n**Модель:** OpenRouter.\n\n**Ограничение:** бесплатная квота может закончиться.")
-    model = secret("OPENROUTER_MODEL", "openrouter/free")
-    st.code(model, language=None)
     if st.button("Начать заново", use_container_width=True):
         st.session_state.clear()
         st.rerun()
@@ -109,16 +106,28 @@ if "regulation_notice" in st.session_state:
 st.subheader("2. Данные запуска")
 left, right = st.columns(2)
 with left:
-    feature = st.text_input("Название фичи *", placeholder="Оформление кредита")
+    feature = st.text_input("Название фичи *", placeholder="Например, оформление кредитной заявки")
 with right:
-    product = st.text_input("Код Product", placeholder="Только утверждённый код")
+    product = st.text_input(
+        "Код продукта (если известен)", placeholder="Например, credits",
+        help="Коды продуктов можно посмотреть в каталоге событий ниже.",
+    )
 
 bt_file = st.file_uploader("Бизнес-требования *", type=["pdf", "docx"], on_change=reset_analysis)
-st.caption("Регламент предзаполнен и доступен для редактирования выше. Синтетический каталог и шаблон итогового XLSX встроены в приложение.")
+st.caption("Подойдёт PDF или DOCX с описанием того, что делает пользователь и что происходит в ответ.")
 
-if st.button("Проверить файлы", type="primary", use_container_width=True):
+with st.expander("Каталог существующих событий"):
+    st.caption("Учебный каталог. Агент сверяет с ним названия и ищет возможные дубли.")
+    st.dataframe(
+        EMBEDDED_CATALOG.dataframe[["Event name", "Product", "Trigger"]].rename(
+            columns={"Event name": "Имя события", "Product": "Код продукта", "Trigger": "Когда срабатывает"}
+        ),
+        use_container_width=True, hide_index=True,
+    )
+
+if st.button("Проверить бизнес-требования", type="primary", use_container_width=True):
     if bt_file is None:
-        st.error("Загрузите обязательный файл: БТ")
+        st.error("Загрузите бизнес-требования в PDF или DOCX.")
     elif not feature.strip():
         st.error("Укажите название фичи.")
     else:
@@ -138,21 +147,19 @@ if "parsed" in st.session_state:
         for error in report.blocking_errors:
             st.error(error)
     else:
-        st.success("БТ читается, встроенные материалы подключены. Можно переходить к анализу требований.")
+        st.success("Документ прочитан.")
     for warning in parsed["bt"].warnings + parsed["catalog"].warnings + report.warnings:
         st.warning(warning)
-    with st.expander("Что распознано"):
-        st.write({"Символов в БТ": len(parsed["bt"].text), "Символов в активном регламенте": len(parsed["regulation_text"]), "Строк во встроенном каталоге": len(parsed["catalog"].dataframe), "Изображений в БТ": len(parsed["bt"].images)})
     if parsed["bt"].images:
         image_description = st.text_area(
-            "Описание информации со скриншотов",
-            help="Если выбранная бесплатная модель не поддерживает изображения, кратко опишите экран и выделенные элементы текстом.",
+            "Что важно на скриншотах (необязательно)",
+            placeholder="Например, кнопка «Отправить» становится активной после заполнения формы.",
             key="image_description",
         )
 
     st.subheader("3. Уточняющие вопросы")
     api_key = secret("OPENROUTER_API_KEY")
-    if st.button("Проанализировать требования", disabled=not report.ok, use_container_width=True):
+    if st.button("Найти, что нужно уточнить", disabled=not report.ok, use_container_width=True):
         if not api_key:
             st.error("Не настроен OPENROUTER_API_KEY. Добавьте ключ в Secrets приложения.")
         else:
@@ -183,10 +190,10 @@ if "questions" in st.session_state:
                     st.caption("Возможные варианты: " + " · ".join(question.options))
                 answers[question.id] = st.text_input(
                     "Ваш ответ",
-                    placeholder="Можно оставить пустым — вопрос попадёт в риски",
+                    placeholder="Напишите решение или оставьте поле пустым",
                     key=f"answer_{question.id}",
                 )
-            if st.form_submit_button("Сохранить ответы и продолжить", use_container_width=True):
+            if st.form_submit_button("Сохранить ответы", use_container_width=True):
                 st.session_state.answers = {
                     key: (value.strip() or "Не знаю — вынести в риски")
                     for key, value in answers.items()
@@ -218,8 +225,11 @@ if "parsed" in st.session_state and st.session_state.parsed["report"].ok:
                 )
                 st.session_state.reviews = reviews
                 if result is not None:
+                    for risk in result.risks:
+                        risk.analyst_decision = ""
                     st.session_state.xlsx = build_workbook(result, TEMPLATE_BYTES)
                     st.session_state.result = result
+                    st.session_state.draft_generation = st.session_state.get("draft_generation", 0) + 1
             except ValidationError:
                 st.error("Модель вернула ответ в неверном формате. Попробуйте сформировать черновик ещё раз.")
             except (OpenRouterError, ValueError) as exc:
@@ -234,23 +244,53 @@ if "reviews" in st.session_state:
         st.success(f"Проверка пройдена. Тестировщик поставил {last_review.score} из 100.")
     elif not last_review.passed:
         st.warning(f"За {MAX_ATTEMPTS} попытки разметка не прошла проверку. Последняя оценка тестировщика — {last_review.score} из 100.")
-    with st.expander("Оценки и замечания тестировщика"):
-        for index, review in enumerate(reviews, 1):
-            st.write(f"Проверка {index} — {review.score} из 100")
-            for remark in review.blockers + review.feedback:
+    if "result" not in st.session_state and not last_review.passed:
+        with st.expander("Что осталось исправить", expanded=True):
+            for remark in dict.fromkeys(last_review.blockers + last_review.feedback):
                 st.text(remark)
 
 if "result" in st.session_state:
     result = st.session_state.result
     st.subheader("Предпросмотр")
-    event_rows = [{"№": i, "Event name": e.event_name, "Product": e.product, "Screen": e.screen, "Object": e.object, "Action": e.action, "Trigger": e.trigger, "Dimensions": e.dimensions, "Проверка": e.check} for i, e in enumerate(result.events, 1)]
-    risk_rows = [{"№": r.number, "Строка БТ": r.requirement_id, "Тип": r.type, "Суть проблемы": r.problem, "Вариант агента": r.agent_suggestion, "У кого уточнить": r.owner, "Решение аналитика": r.analyst_decision} for r in result.risks]
-    first, second = st.tabs([f"Events · {len(event_rows)}", f"Риски · {len(risk_rows)}"])
+    event_rows = [
+        {"Имя события": e.event_name, "Когда срабатывает": e.trigger, "Параметры": e.dimensions,
+         "Статус": "Проверка пройдена" if e.check == "OK" else "Нужно уточнить"}
+        for e in result.events
+    ]
+    first, second = st.tabs([f"События ({len(event_rows)})", f"Риски ({len(result.risks)})"])
     with first:
         st.dataframe(pd.DataFrame(event_rows), use_container_width=True, hide_index=True)
     with second:
-        st.dataframe(pd.DataFrame(risk_rows), use_container_width=True, hide_index=True)
+        if not result.risks:
+            st.info("Рисков для ручного уточнения нет.")
+        else:
+            st.caption("Сохранённые решения появятся на листе «Риски». Пустые поля можно заполнить позже.")
+            generation = st.session_state.get("draft_generation", 0)
+            with st.form("risk_decisions_form"):
+                decisions = []
+                for index, risk in enumerate(result.risks, 1):
+                    st.text(f"{index}. {risk.problem}")
+                    if risk.requirement_id:
+                        st.caption(f"Пункт требований — {risk.requirement_id}")
+                    if risk.agent_suggestion:
+                        st.caption(f"Предложение агента — {risk.agent_suggestion}")
+                    decisions.append(st.text_area(
+                        f"Решение по риску {index}",
+                        value=risk.analyst_decision,
+                        placeholder="Например, отправлять событие после успешного сохранения формы.",
+                        key=f"risk_decision_{generation}_{index}",
+                    ))
+                if st.form_submit_button("Сохранить решения в Excel"):
+                    updated = result.model_copy(deep=True)
+                    for risk, decision in zip(updated.risks, decisions, strict=True):
+                        risk.analyst_decision = decision.strip()
+                    try:
+                        st.session_state.xlsx = build_workbook(updated, TEMPLATE_BYTES)
+                        st.session_state.result = updated
+                        st.success("Решения сохранены. Обновлённый Excel готов к скачиванию.")
+                    except ValueError as exc:
+                        st.error(str(exc))
     filename = f"разметка_{normalize_feature_filename(feature)}_черновик.xlsx"
     st.download_button("Скачать XLSX", data=st.session_state.xlsx, file_name=filename, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True)
-    st.caption("Файл является черновиком. OK означает только прохождение автоматических проверок, а не согласование человеком.")
+    st.caption("Трекинг-план остаётся черновиком до согласования аналитиком.")
 
