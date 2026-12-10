@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import io
 from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
 
 from .schemas import AgentResponse
 
@@ -14,7 +16,61 @@ YELLOW_FILL = PatternFill("solid", fgColor="FFF2D8")
 RED_FILL = PatternFill("solid", fgColor="FBE6E6")
 BAND_FILL = PatternFill("solid", fgColor="F0F5F9")
 HEADER_FILL = PatternFill("solid", fgColor="233B50")
+GREEN_FILL = PatternFill("solid", fgColor="E3F4E8")
 BODY_FONT = Font(name="Calibri", size=10, color="233B50")
+APPLIED_PREFIX = "Применено в разметке: "
+
+# Технические заголовки сохраняются ради совместимости с шаблоном и формулами.
+# Русские пояснения добавляются примечаниями к ячейкам заголовков.
+HEADER_NOTES = {
+    ("Events", "G1"): "Когда отправляется событие: кто действует и в какой момент. 1–3 предложения.",
+    ("Events", "H1"): "Параметры события в формате dimension_N=name; номера и смысл — только из каталога.",
+    ("Events", "I1"): "OK — автоматические проверки пройдены. Это не согласование: строку проверяет аналитик.",
+    ("Риски", "G1"): "Решение аналитика. Пустая ячейка — риск открыт. «Применено в разметке» — решение уже учтено в листе Events.",
+}
+
+
+def _add_header_notes(workbook: Workbook) -> None:
+    for (sheet_name, cell), text in HEADER_NOTES.items():
+        if sheet_name in workbook.sheetnames:
+            comment = Comment(text, "Event Naming Agent")
+            comment.width, comment.height = 260, 90
+            workbook[sheet_name][cell].comment = comment
+
+
+def _fit_rows(sheet, first_row: int, last_row: int, min_height: float = 30.0) -> None:
+    """Высота строк по самому длинному тексту: в шаблоне высоты фиксированы, и длинное
+    описание момента отправки обрезалось бы."""
+    import math
+    widths = {
+        column: (sheet.column_dimensions[get_column_letter(column)].width or 10)
+        for column in range(1, sheet.max_column + 1)
+    }
+    for row in range(first_row, last_row + 1):
+        lines = 1
+        for column, width in widths.items():
+            value = sheet.cell(row, column).value
+            if not isinstance(value, str) or value.startswith("="):
+                continue
+            chars_per_line = max(int(width * 1.0), 8)
+            lines = max(lines, sum(math.ceil(max(len(part), 1) / chars_per_line) for part in value.split("\n")))
+        sheet.row_dimensions[row].height = max(min_height, 14 * lines + 10)
+
+
+def _setup_print(sheet) -> None:
+    sheet.page_setup.orientation = "landscape"
+    sheet.page_setup.fitToWidth = 1
+    sheet.page_setup.fitToHeight = 0
+    sheet.sheet_properties.pageSetUpPr.fitToPage = True
+    sheet.print_title_rows = "1:1"
+
+
+def _add_decision_hint(sheet, last_row: int) -> None:
+    hint = DataValidation(allow_blank=True, showInputMessage=True)
+    hint.promptTitle = "Решение аналитика"
+    hint.prompt = "Одно решение по риску. Пустая ячейка — риск открыт."
+    hint.add(f"G2:G{max(last_row, 2) + 50}")
+    sheet.add_data_validation(hint)
 
 
 def _ensure_sheet(workbook: Workbook, name: str, headers: list[str]):
@@ -83,7 +139,13 @@ def _format_sheet(sheet, *, styled_header: bool = False) -> None:
                 cell.fill = BAND_FILL
 
 
-def build_workbook(result: AgentResponse, template_bytes: bytes | None = None) -> bytes:
+def build_workbook(
+    result: AgentResponse,
+    template_bytes: bytes | None = None,
+    applied_decisions: list[dict] | None = None,
+) -> bytes:
+    """Собирает Excel. applied_decisions — решения аналитика, уже применённые к событиям;
+    они добавляются в конец листа «Риски» как закрытые, чтобы было видно, откуда изменения."""
     if template_bytes:
         workbook = load_workbook(io.BytesIO(template_bytes))
         events_sheet, risks_sheet = _prepare_embedded_template(workbook)
@@ -125,8 +187,11 @@ def build_workbook(result: AgentResponse, template_bytes: bytes | None = None) -
             check_cell.data_type = "s"
             check_cell.fill = YELLOW_FILL
 
+    number = 0
     for risk in result.risks:
-        risks_sheet.append([risk.number, risk.requirement_id, risk.type, risk.problem, risk.agent_suggestion, risk.owner, risk.analyst_decision])
+        number += 1
+        problem = risk.problem + (f"\nСобытие: {risk.event_name}" if risk.event_name else "")
+        risks_sheet.append([number, risk.requirement_id, risk.type, problem, risk.agent_suggestion, risk.owner, risk.analyst_decision])
         for cell in risks_sheet[risks_sheet.max_row][1:]:
             cell.data_type = "s"
         risks_sheet.cell(risks_sheet.max_row, 3).fill = (
@@ -134,14 +199,39 @@ def build_workbook(result: AgentResponse, template_bytes: bytes | None = None) -
         )
         risks_sheet.cell(risks_sheet.max_row, 7).fill = YELLOW_FILL
 
+    for decision in applied_decisions or []:
+        number += 1
+        problem = decision.get("question", "") + (
+            f"\nСобытие: {decision['event_name']}" if decision.get("event_name") else ""
+        )
+        risks_sheet.append([
+            number, decision.get("requirement_id", ""), decision.get("risk_type", ""), problem, "", "",
+            APPLIED_PREFIX + decision.get("decision", ""),
+        ])
+        for cell in risks_sheet[risks_sheet.max_row][1:]:
+            cell.data_type = "s"
+        risks_sheet.cell(risks_sheet.max_row, 7).fill = GREEN_FILL
+
     if template_bytes:
         _format_sheet(risks_sheet, styled_header=True)
     else:
         for sheet in (events_sheet, risks_sheet):
             _format_sheet(sheet)
+    for row in risks_sheet.iter_rows(min_row=2, min_col=1, max_col=2):
+        for cell in row:
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    _fit_rows(events_sheet, 2, len(result.events) + 1)
+    _fit_rows(risks_sheet, 2, risks_sheet.max_row)
+    for sheet in (events_sheet, risks_sheet):
+        _setup_print(sheet)
+    if template_bytes and len(result.events) + 1 < events_sheet.max_row:
+        events_sheet.print_area = f"A1:I{len(result.events) + 1}"
+    _add_decision_hint(risks_sheet, risks_sheet.max_row)
+    _add_header_notes(workbook)
+    workbook.properties.title = "Черновик разметки событий"
+    workbook.properties.creator = "Event Naming Agent (учебный проект)"
     workbook.calculation.fullCalcOnLoad = True
     workbook.calculation.forceFullCalc = True
     buffer = io.BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
-

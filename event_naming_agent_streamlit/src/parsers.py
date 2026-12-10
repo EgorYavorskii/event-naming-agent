@@ -51,13 +51,25 @@ def parse_text_document(uploaded_file) -> ParsedDocument:
                 continue
         raise ValueError("Не удалось определить кодировку TXT-файла")
     if suffix == ".pdf":
-        reader = PdfReader(io.BytesIO(data))
+        try:
+            reader = PdfReader(io.BytesIO(data))
+        except Exception as exc:  # pypdf поднимает разные исключения для повреждённых файлов
+            raise ValueError("PDF не открывается. Сохраните документ заново и загрузите ещё раз.") from exc
         pages = [(page.extract_text() or "").strip() for page in reader.pages]
         text = "\n\n".join(f"[Страница {i}]\n{page}" for i, page in enumerate(pages, 1) if page)
-        warnings = [] if text.strip() else ["В PDF не найден текстовый слой; возможно, требуется OCR."]
+        warnings = [] if text.strip() else ["В PDF нет текстового слоя: похоже, это скан. Агент такой файл не прочитает."]
+        words = re.findall(r"\S+", text)
+        if words and sum(len(w) for w in words) / len(words) > 14:
+            warnings.append(
+                "Похоже, при чтении PDF потерялись пробелы между словами. Проверьте пункты требований ниже; "
+                "если текст искажён, загрузите тот же документ в DOCX."
+            )
         return ParsedDocument(text=text, warnings=warnings)
     if suffix == ".docx":
-        document = Document(io.BytesIO(data))
+        try:
+            document = Document(io.BytesIO(data))
+        except Exception as exc:
+            raise ValueError("DOCX не открывается. Сохраните документ в Word заново и загрузите ещё раз.") from exc
         blocks: list[str] = []
         for paragraph in document.paragraphs:
             value = paragraph.text.strip()
@@ -80,9 +92,14 @@ def parse_text_document(uploaded_file) -> ParsedDocument:
             pass
         warnings = []
         if images:
-            warnings.append(f"Из DOCX извлечено изображений: {len(images)}. Их связь с пунктами БТ проверяется моделью и аналитиком.")
+            warnings.append(
+                f"В документе есть изображения: {len(images)}. Агент читает только текст. "
+                "Если на скриншоте важная деталь, опишите её в поле под проверкой."
+            )
         return ParsedDocument(text="\n".join(blocks), images=images, warnings=warnings)
-    raise ValueError(f"Неподдерживаемый формат: {suffix or 'без расширения'}")
+    raise ValueError(
+        f"Формат {suffix or 'без расширения'} не поддерживается. Загрузите бизнес-требования в PDF или DOCX."
+    )
 
 
 def parse_catalog(uploaded_file) -> CatalogData:
@@ -123,3 +140,48 @@ def normalize_feature_filename(feature_name: str) -> str:
     value = re.sub(r"_+", "_", value).strip("_")
     return value or "feature"
 
+
+
+@dataclass
+class Requirement:
+    id: str
+    text: str
+
+
+_PAGE_MARKER = re.compile(r"^\[(Страница|Таблица) \d+\]$")
+_EXPLICIT_NUMBER = re.compile(r"^\s*(?:п\.?\s*)?(\d+(?:\.\d+)*)[.)]?\s+(.+)$", re.IGNORECASE)
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?…])\s+(?=[«\"(]?[А-ЯЁA-Z0-9])")
+
+
+def split_requirements(text: str) -> list[Requirement]:
+    """Делит БТ на пункты.
+
+    Если строки документа пронумерованы («1.», «2.1)»), сохраняются номера автора.
+    Иначе каждое предложение получает сквозной номер, чтобы вопросы и риски могли
+    ссылаться на конкретный пункт.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not _PAGE_MARKER.match(line.strip())]
+    numbered = [_EXPLICIT_NUMBER.match(line) for line in lines]
+    if lines and sum(1 for m in numbered if m) >= max(2, len(lines) // 2):
+        items: list[Requirement] = []
+        for line, match in zip(lines, numbered):
+            if match:
+                items.append(Requirement(match.group(1), match.group(2).strip()))
+            elif items:
+                items[-1].text += " " + line
+        return items
+    # Склеиваем строки, разорванные переносом в PDF: продолжение начинается со строчной буквы.
+    paragraphs: list[str] = []
+    for line in lines:
+        if paragraphs and not paragraphs[-1].rstrip().endswith((".", "!", "?", "…", ":", ";")) and line[:1].islower():
+            paragraphs[-1] += " " + line
+        else:
+            paragraphs.append(line)
+    sentences: list[str] = []
+    for line in paragraphs:
+        sentences.extend(part.strip() for part in _SENTENCE_SPLIT.split(line) if part.strip())
+    return [Requirement(str(index), sentence) for index, sentence in enumerate(sentences, 1)]
+
+
+def numbered_requirements_text(items: list[Requirement]) -> str:
+    return "\n".join(f"[п. {item.id}] {item.text}" for item in items)

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from .schemas import ALLOWED_ACTIONS, AgentResponse, RiskDraft
+from .schemas import ALLOWED_ACTIONS, STATUS_NEEDS_REVIEW, STATUS_OK, AgentResponse, RiskDraft
 
 
 EVENT_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,99}$")
@@ -46,16 +46,22 @@ def find_sensitive_references(text: str) -> list[str]:
 def validate_inputs(bt_text: str, regulation_text: str, catalog: pd.DataFrame) -> ValidationReport:
     report = ValidationReport()
     if not bt_text.strip():
-        report.blocking_errors.append("В БТ не найден читаемый текст с требованиями к событиям.")
+        report.blocking_errors.append(
+            "В файле нет текста, который можно прочитать. Если это скан, сохраните документ "
+            "как DOCX или PDF с текстовым слоем."
+        )
     if not regulation_text.strip():
-        report.blocking_errors.append("В регламенте не найден читаемый текст.")
+        report.blocking_errors.append("Регламент пуст. Откройте вкладку «Регламент» и верните встроенную версию.")
     if catalog.empty:
-        report.blocking_errors.append("Каталог событий пуст.")
-    if len(bt_text.strip()) < 40:
-        report.warnings.append("Текст БТ очень короткий — проверьте, что все пункты распознаны.")
+        report.blocking_errors.append("Каталог событий пуст. Без него агент не проверит дубли.")
+    if bt_text.strip() and len(bt_text.strip()) < 40:
+        report.warnings.append("Текст бизнес-требований очень короткий. Проверьте, что документ распознан полностью.")
     sensitive = find_sensitive_references(bt_text)
     if sensitive:
-        report.warnings.append("В БТ упомянуты потенциально чувствительные поля: " + ", ".join(sensitive) + ". Они не будут добавлены в dimensions.")
+        report.warnings.append(
+            "В требованиях упомянуты чувствительные данные: " + ", ".join(sensitive)
+            + ". Агент не добавит их в параметры событий и вынесет в риски."
+        )
     return report
 
 
@@ -66,71 +72,110 @@ def _existing_event_names(catalog: pd.DataFrame) -> set[str]:
     return {str(v).strip().lower() for v in catalog[candidates[0]].dropna() if str(v).strip()}
 
 
-def validate_agent_result(result: AgentResponse, catalog: pd.DataFrame) -> AgentResponse:
+def validate_agent_result(
+    result: AgentResponse,
+    catalog: pd.DataFrame,
+    confirmed_reuse: set[str] | frozenset[str] = frozenset(),
+) -> AgentResponse:
+    """Проверяет черновик по регламенту и каталогу.
+
+    confirmed_reuse — имена событий из каталога, для которых аналитик в решении по риску
+    разрешил использовать существующее событие. Только для них флаг reuses_catalog_event
+    снимает пометку о дубле; без решения человека дубль всегда остаётся риском.
+    """
     existing = _existing_event_names(catalog)
     seen: set[str] = set()
     unique_risks: dict[tuple[str, str], RiskDraft] = {}
+    def norm(text: str) -> str:
+        return " ".join(text.casefold().split()).rstrip(".?")
+
     for risk in result.risks:
-        key = (risk.requirement_id.strip(), " ".join(risk.problem.casefold().split()).rstrip(".?"))
+        # Номера пунктов могут уточняться при пересборке, поэтому одинаковый вопрос — один риск.
+        key = (risk.event_name.strip(), norm(risk.problem))
         unique_risks.setdefault(key, risk)
     result.risks = list(unique_risks.values())
     for number, risk in enumerate(result.risks, 1):
         risk.number = number
     next_risk = len(result.risks) + 1
 
-    def add_risk(req_id: str, kind: str, problem: str, suggestion: str = "") -> None:
+    def add_risk(req_id: str, kind: str, problem: str, suggestion: str = "", event_name: str = "",
+                 owner: str = "Системный аналитик") -> None:
         nonlocal next_risk
-        if any(r.requirement_id == req_id and r.problem == problem for r in result.risks):
+        if any(norm(r.problem) == norm(problem) for r in result.risks):
             return
-        result.risks.append(RiskDraft(number=next_risk, requirement_id=req_id, type=kind, problem=problem, agent_suggestion=suggestion))
+        result.risks.append(RiskDraft(
+            number=next_risk, requirement_id=req_id, event_name=event_name, type=kind,
+            problem=problem, agent_suggestion=suggestion, owner=owner,
+        ))
         next_risk += 1
 
     for event in result.events:
         problems: list[str] = []
         expected = "_".join(part for part in (event.product, event.screen, event.object, event.action) if part)
         if not EVENT_PATTERN.fullmatch(event.event_name):
-            problems.append("Event name нарушает формат a-z, 0-9, snake_case или длину 100 символов")
+            problems.append("имя события нарушает формат: только a-z, 0-9 и _, начало с буквы, до 100 символов")
         if event.event_name != expected:
-            problems.append("Event name не совпадает с Product / Screen / Object / Action")
+            problems.append("имя события не собрано из Product, Screen, Object и Action")
         if event.action not in ALLOWED_ACTIONS:
-            problems.append("Action не входит в разрешённый справочник")
+            problems.append("Action не входит в разрешённый список")
         if not event.product or not SNAKE_PATTERN.fullmatch(event.product):
-            problems.append("Product отсутствует или не подтверждён в snake_case")
+            problems.append("Product не указан или записан не в snake_case")
         if not event.screen and not event.object:
-            problems.append("Screen и Object одновременно пустые")
+            problems.append("Screen и Object пустые одновременно")
         for value, label in ((event.screen, "Screen"), (event.object, "Object")):
             if value and not SNAKE_PATTERN.fullmatch(value):
-                problems.append(f"{label} должен быть в snake_case")
+                problems.append(f"{label} нужно записать в snake_case")
         dimension_items = [x.strip() for x in event.dimensions.split(";") if x.strip()]
         dimension_numbers: list[int] = []
         for item in dimension_items:
             match = DIMENSION_PATTERN.fullmatch(item)
             if not match:
-                problems.append(f"Некорректная запись dimension: {item}")
+                problems.append(f"параметр записан не по формату dimension_N=name: {item}")
             else:
                 dimension_numbers.append(int(match.group(1)))
         if dimension_numbers != sorted(set(dimension_numbers)):
-            problems.append("Dimensions должны идти по возрастанию и без повторов")
+            problems.append("параметры должны идти по возрастанию номера и без повторов")
         sensitive = find_sensitive_references(event.event_name + " " + event.dimensions)
         if sensitive:
-            problems.append("Обнаружены запрещённые чувствительные поля: " + ", ".join(sensitive))
-        is_duplicate = bool(event.event_name) and (event.event_name in existing or event.event_name in seen)
+            problems.append("в имени или параметрах есть запрещённые данные: " + ", ".join(sensitive))
+        if not event.trigger.strip():
+            problems.append("не описано, когда отправляется событие")
+
+        in_catalog = bool(event.event_name) and event.event_name in existing
+        reuse_confirmed = in_catalog and event.reuses_catalog_event and event.event_name in confirmed_reuse
+        if not reuse_confirmed:
+            event.reuses_catalog_event = False
+        is_duplicate = bool(event.event_name) and (
+            (in_catalog and not reuse_confirmed) or event.event_name in seen
+        )
         if is_duplicate:
             add_risk(
                 event.requirement_id, "Возможный дубль",
-                f"Использовать существующее событие {event.event_name} или уточнить, чем отличается новое?",
+                f"Использовать существующее событие {event.event_name} или описать, чем отличается новое?",
+                "Если смысл и момент отправки совпадают, использовать событие из каталога.",
+                event.event_name, "Владелец каталога",
             )
         seen.add(event.event_name)
-        if not event.trigger.strip():
-            problems.append("Не указан конкретный Trigger")
-        if problems:
-            event.check = "Требует согласования: " + "; ".join(dict.fromkeys(problems))
-            add_risk(event.requirement_id, "Расхождение с регламентом", "; ".join(dict.fromkeys(problems)), event.comment)
-        elif is_duplicate:
-            event.check = "Требует согласования: возможный дубль события"
-        elif event.check.strip().upper() == "OK":
-            event.check = "OK"
-        else:
-            event.check = "Требует согласования"
-    return result
 
+        reasons: list[str] = []
+        if problems:
+            reasons.extend(problems)
+            add_risk(
+                event.requirement_id, "Расхождение с регламентом",
+                f"Как исправить событие {event.event_name or 'без имени'}: " + "; ".join(dict.fromkeys(problems)) + "?",
+                event.comment, event.event_name,
+            )
+        if is_duplicate:
+            reasons.append("возможный дубль события")
+        model_check = event.check.strip()
+        if model_check.upper() != STATUS_OK:
+            detail = model_check.split(":", 1)[1].strip() if ":" in model_check else ""
+            if detail:
+                reasons.insert(0, detail)
+            elif not reasons:
+                reasons.append("агент не подтвердил все поля")
+        if reasons:
+            event.check = STATUS_NEEDS_REVIEW + ": " + "; ".join(dict.fromkeys(reasons))
+        else:
+            event.check = STATUS_OK
+    return result

@@ -19,7 +19,7 @@ FAIL = dict(PASS, coverage=24, feedback=["Уточнить сценарий 1"])
 
 class ReviewWorkflowTests(TestCase):
     def run_workflow(self, responses, *, prompt="БТ", product=None):
-        with patch("src.review.call_openrouter", side_effect=responses) as call:
+        with patch("src.openrouter_client.call_openrouter", side_effect=responses) as call:
             result, reviews = generate_reviewed_result(
                 api_key="test", model="writer", review_model="judge", prompt=prompt,
                 catalog=pd.DataFrame({"Event name": []}), on_stage=lambda _: None, product=product,
