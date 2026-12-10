@@ -12,8 +12,9 @@ from src.excel_output import build_workbook
 from src.openrouter_client import OpenRouterError, call_openrouter
 from src.parsers import catalog_as_text, normalize_feature_filename, parse_catalog, parse_text_document
 from src.prompts import SYSTEM_PROMPT, build_generation_prompt, build_questions_prompt
-from src.schemas import AgentResponse, QUESTIONS_JSON_SCHEMA, RESULT_JSON_SCHEMA, QuestionsResponse
-from src.validators import validate_agent_result, validate_inputs
+from src.review import MAX_ATTEMPTS, PASS_SCORE, generate_reviewed_result
+from src.schemas import QUESTIONS_JSON_SCHEMA, QuestionsResponse
+from src.validators import validate_inputs
 
 
 st.set_page_config(page_title="Агент нейминга событий", page_icon="🧭", layout="wide")
@@ -32,7 +33,7 @@ def secret(name: str, default: str = "") -> str:
 
 
 def reset_analysis() -> None:
-    for key in ("parsed", "questions", "answers", "result", "xlsx"):
+    for key in ("parsed", "questions", "answers", "result", "xlsx", "reviews"):
         st.session_state.pop(key, None)
 
 
@@ -125,9 +126,8 @@ if st.button("Проверить файлы", type="primary", use_container_widt
             bt = parse_text_document(bt_file)
             active_regulation = st.session_state.regulation_text
             report = validate_inputs(bt.text, active_regulation, EMBEDDED_CATALOG.dataframe)
+            reset_analysis()
             st.session_state.parsed = {"bt": bt, "regulation_text": active_regulation, "catalog": EMBEDDED_CATALOG, "report": report}
-            st.session_state.pop("questions", None)
-            st.session_state.pop("result", None)
         except Exception as exc:
             st.error(f"Не удалось прочитать файлы: {exc}")
 
@@ -195,8 +195,12 @@ if "questions" in st.session_state:
 
 if "parsed" in st.session_state and st.session_state.parsed["report"].ok:
     st.subheader("4. Черновик разметки")
+    st.caption(f"Excel доступен после проверки тестировщиком. Проходной балл — {PASS_SCORE} из 100.")
     if st.button("Сформировать черновик", type="primary", use_container_width=True):
-        if not secret("OPENROUTER_API_KEY"):
+        for key in ("result", "xlsx", "reviews"):
+            st.session_state.pop(key, None)
+        api_key = secret("OPENROUTER_API_KEY")
+        if not api_key:
             st.error("Не настроен OPENROUTER_API_KEY.")
         else:
             parsed = st.session_state.parsed
@@ -204,19 +208,37 @@ if "parsed" in st.session_state and st.session_state.parsed["report"].ok:
             image_description = st.session_state.get("image_description", "")
             bt_for_model = parsed["bt"].text + ("\n\nОПИСАНИЕ СКРИНШОТОВ ОТ АНАЛИТИКА:\n" + image_description if image_description.strip() else "")
             prompt = build_generation_prompt(feature, product, bt_for_model, parsed["regulation_text"], catalog_as_text(parsed["catalog"]), answers_text)
+            stage = st.empty()
             try:
-                with st.spinner("Формирую черновую разметку и проверяю её..."):
-                    raw = call_openrouter(api_key=secret("OPENROUTER_API_KEY"), model=secret("OPENROUTER_MODEL", "openrouter/free"), system_prompt=SYSTEM_PROMPT, user_prompt=prompt, schema=RESULT_JSON_SCHEMA)
-                    result = AgentResponse.model_validate(raw)
-                    if result.status == "blocked":
-                        st.error(result.blocked_reason)
-                    else:
-                        result = validate_agent_result(result, parsed["catalog"].dataframe)
-                        xlsx = build_workbook(result, TEMPLATE_BYTES)
-                        st.session_state.result = result
-                        st.session_state.xlsx = xlsx
-            except (OpenRouterError, ValidationError) as exc:
+                result, reviews = generate_reviewed_result(
+                    api_key=api_key, model=model,
+                    review_model=secret("OPENROUTER_REVIEW_MODEL") or model,
+                    prompt=prompt, catalog=parsed["catalog"].dataframe,
+                    on_stage=stage.info,
+                )
+                st.session_state.reviews = reviews
+                if result is not None:
+                    st.session_state.xlsx = build_workbook(result, TEMPLATE_BYTES)
+                    st.session_state.result = result
+            except ValidationError:
+                st.error("Модель вернула ответ в неверном формате. Попробуйте сформировать черновик ещё раз.")
+            except (OpenRouterError, ValueError) as exc:
                 st.error(str(exc))
+            finally:
+                stage.empty()
+
+if "reviews" in st.session_state:
+    reviews = st.session_state.reviews
+    last_review = reviews[-1]
+    if "result" in st.session_state:
+        st.success(f"Проверка пройдена. Тестировщик поставил {last_review.score} из 100.")
+    elif not last_review.passed:
+        st.warning(f"За {MAX_ATTEMPTS} попытки разметка не прошла проверку. Последняя оценка тестировщика — {last_review.score} из 100.")
+    with st.expander("Оценки и замечания тестировщика"):
+        for index, review in enumerate(reviews, 1):
+            st.write(f"Проверка {index} — {review.score} из 100")
+            for remark in review.blockers + review.feedback:
+                st.text(remark)
 
 if "result" in st.session_state:
     result = st.session_state.result

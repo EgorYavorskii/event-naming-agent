@@ -10,9 +10,11 @@ from .schemas import AgentResponse
 
 EVENT_HEADERS = ["№", "Event name\n(имя события)", "Product", "Screen", "Object", "Action", "Trigger\n(когда и почему отправляется)", "Dimensions\n(одной строкой)", "Проверка"]
 RISK_HEADERS = ["№", "Строка БТ", "Тип", "Суть проблемы", "Вариант агента", "У кого уточнить", "Решение аналитика"]
-YELLOW_FILL = PatternFill("solid", fgColor="FFF2CC")
-RED_FILL = PatternFill("solid", fgColor="F4CCCC")
-HEADER_FILL = PatternFill("solid", fgColor="E9EAEC")
+YELLOW_FILL = PatternFill("solid", fgColor="FFF2D8")
+RED_FILL = PatternFill("solid", fgColor="FBE6E6")
+BAND_FILL = PatternFill("solid", fgColor="F0F5F9")
+HEADER_FILL = PatternFill("solid", fgColor="233B50")
+BODY_FONT = Font(name="Calibri", size=10, color="233B50")
 
 
 def _ensure_sheet(workbook: Workbook, name: str, headers: list[str]):
@@ -56,20 +58,29 @@ def _clear_data(sheet) -> None:
         sheet.delete_rows(2, sheet.max_row - 1)
 
 
-def _format_sheet(sheet) -> None:
+def _format_sheet(sheet, *, styled_header: bool = False) -> None:
+    sheet.sheet_view.showGridLines = False
     if not sheet.freeze_panes:
         sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
-    for cell in sheet[1]:
-        cell.font = Font(bold=True, color="18191B")
-        cell.fill = HEADER_FILL
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    widths = {1: 7, 2: 42, 3: 18, 4: 20, 5: 22, 6: 14, 7: 55, 8: 48, 9: 45}
-    for index in range(1, sheet.max_column + 1):
-        sheet.column_dimensions[get_column_letter(index)].width = widths.get(index, 28)
+    if not styled_header:
+        sheet.row_dimensions[1].height = 34
+        for cell in sheet[1]:
+            cell.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+            cell.fill = HEADER_FILL
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        widths = (
+            (6, 40, 14, 17, 19, 12, 49, 35, 29) if sheet.title == "Events"
+            else (6, 15, 25, 45, 45, 22, 32)
+        )
+        for index, width in enumerate(widths, 1):
+            sheet.column_dimensions[get_column_letter(index)].width = width
     for row in sheet.iter_rows(min_row=2):
         for cell in row:
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.font = BODY_FONT
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            if cell.row % 2 == 1 and not cell.fill.patternType:
+                cell.fill = BAND_FILL
 
 
 def build_workbook(result: AgentResponse, template_bytes: bytes | None = None) -> bytes:
@@ -100,23 +111,31 @@ def build_workbook(result: AgentResponse, template_bytes: bytes | None = None) -
                 raise ValueError("В шаблоне недостаточно строк для результата")
             values = [event.product, event.screen, event.object, event.action, event.trigger, event.dimensions]
             for column, value in enumerate(values, 3):
-                events_sheet.cell(row, column).value = value
+                cell = events_sheet.cell(row, column)
+                cell.value = value
+                cell.data_type = "s"
             target_row = row
         else:
             values = [index, event.event_name, event.product, event.screen, event.object, event.action, event.trigger, event.dimensions, event.check]
             events_sheet.append(values)
             target_row = events_sheet.max_row
         if event.check != "OK":
-            for cell in events_sheet[target_row]:
-                cell.fill = YELLOW_FILL
+            check_cell = events_sheet.cell(target_row, 9)
+            check_cell.value = event.check
+            check_cell.data_type = "s"
+            check_cell.fill = YELLOW_FILL
 
     for risk in result.risks:
         risks_sheet.append([risk.number, risk.requirement_id, risk.type, risk.problem, risk.agent_suggestion, risk.owner, risk.analyst_decision])
-        for cell in risks_sheet[risks_sheet.max_row]:
-            cell.fill = RED_FILL if risk.type == "Расхождение с регламентом" else YELLOW_FILL
+        for cell in risks_sheet[risks_sheet.max_row][1:]:
+            cell.data_type = "s"
+        risks_sheet.cell(risks_sheet.max_row, 3).fill = (
+            RED_FILL if risk.type == "Расхождение с регламентом" else YELLOW_FILL
+        )
+        risks_sheet.cell(risks_sheet.max_row, 7).fill = YELLOW_FILL
 
     if template_bytes:
-        _format_sheet(risks_sheet)
+        _format_sheet(risks_sheet, styled_header=True)
     else:
         for sheet in (events_sheet, risks_sheet):
             _format_sheet(sheet)
