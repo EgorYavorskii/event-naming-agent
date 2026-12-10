@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from src.excel_output import build_workbook
 from src.openrouter_client import OpenRouterError, call_openrouter
 from src.parsers import catalog_as_text, normalize_feature_filename, parse_catalog, parse_text_document
-from src.prompts import SYSTEM_PROMPT, build_generation_prompt, build_questions_prompt
+from src.prompts import SYSTEM_PROMPT, build_generation_prompt, build_questions_prompt, build_risk_revision_prompt
 from src.review import MAX_ATTEMPTS, PASS_SCORE, generate_reviewed_result
 from src.schemas import QUESTIONS_JSON_SCHEMA, QuestionsResponse
 from src.validators import validate_inputs
@@ -23,6 +23,7 @@ ASSETS_DIR = Path(__file__).parent / "assets"
 DEFAULT_REGULATION_TEXT = (ASSETS_DIR / "regulation.md").read_text(encoding="utf-8")
 TEMPLATE_BYTES = (ASSETS_DIR / "tracking_plan_template.xlsx").read_bytes()
 EMBEDDED_CATALOG = parse_catalog(ASSETS_DIR / "existing_events_catalog.xlsx")
+PRODUCT_CODES = sorted(EMBEDDED_CATALOG.dataframe["Product"].dropna().str.strip().unique())
 
 
 def secret(name: str, default: str = "") -> str:
@@ -33,7 +34,8 @@ def secret(name: str, default: str = "") -> str:
 
 
 def reset_analysis() -> None:
-    for key in ("parsed", "questions", "answers", "result", "xlsx", "reviews"):
+    for key in ("parsed", "questions", "answers", "result", "xlsx", "reviews",
+                "draft_context", "risk_decisions", "revision_reviews", "revision_notice"):
         st.session_state.pop(key, None)
 
 
@@ -108,9 +110,10 @@ left, right = st.columns(2)
 with left:
     feature = st.text_input("Название фичи *", placeholder="Например, оформление кредитной заявки")
 with right:
-    product = st.text_input(
-        "Код продукта (если известен)", placeholder="Например, credits",
-        help="Коды продуктов можно посмотреть в каталоге событий ниже.",
+    product = st.selectbox(
+        "Код продукта *", PRODUCT_CODES, index=None, placeholder="Выберите продукт",
+        key="selected_product", on_change=reset_analysis,
+        help="Список кодов загружается из каталога событий.",
     )
 
 bt_file = st.file_uploader("Бизнес-требования *", type=["pdf", "docx"], on_change=reset_analysis)
@@ -130,6 +133,8 @@ if st.button("Проверить бизнес-требования", type="prima
         st.error("Загрузите бизнес-требования в PDF или DOCX.")
     elif not feature.strip():
         st.error("Укажите название фичи.")
+    elif product not in PRODUCT_CODES:
+        st.error("Выберите код продукта из списка.")
     else:
         try:
             bt = parse_text_document(bt_file)
@@ -140,7 +145,7 @@ if st.button("Проверить бизнес-требования", type="prima
         except Exception as exc:
             st.error(f"Не удалось прочитать файлы: {exc}")
 
-if "parsed" in st.session_state:
+if "parsed" in st.session_state and product in PRODUCT_CODES:
     parsed = st.session_state.parsed
     report = parsed["report"]
     if report.blocking_errors:
@@ -172,7 +177,7 @@ if "parsed" in st.session_state:
             except (OpenRouterError, ValidationError) as exc:
                 st.error(str(exc))
 
-if "questions" in st.session_state:
+if "questions" in st.session_state and product in PRODUCT_CODES:
     questions = st.session_state.questions
     if questions.status == "blocked":
         st.warning(questions.blocked_reason or "В требованиях есть критическая неопределённость. Можно уточнить её ниже или сразу вынести в риски.")
@@ -200,11 +205,11 @@ if "questions" in st.session_state:
                 }
                 st.success("Ответы сохранены. Теперь можно сформировать черновик.")
 
-if "parsed" in st.session_state and st.session_state.parsed["report"].ok:
+if product in PRODUCT_CODES and "parsed" in st.session_state and st.session_state.parsed["report"].ok:
     st.subheader("4. Черновик разметки")
     st.caption(f"Excel доступен после проверки тестировщиком. Проходной балл — {PASS_SCORE} из 100.")
     if st.button("Сформировать черновик", type="primary", use_container_width=True):
-        for key in ("result", "xlsx", "reviews"):
+        for key in ("result", "xlsx", "reviews", "draft_context", "risk_decisions", "revision_reviews"):
             st.session_state.pop(key, None)
         api_key = secret("OPENROUTER_API_KEY")
         if not api_key:
@@ -221,7 +226,7 @@ if "parsed" in st.session_state and st.session_state.parsed["report"].ok:
                     api_key=api_key, model=model,
                     review_model=secret("OPENROUTER_REVIEW_MODEL") or model,
                     prompt=prompt, catalog=parsed["catalog"].dataframe,
-                    on_stage=stage.info,
+                    on_stage=stage.info, product=product,
                 )
                 st.session_state.reviews = reviews
                 if result is not None:
@@ -229,6 +234,9 @@ if "parsed" in st.session_state and st.session_state.parsed["report"].ok:
                         risk.analyst_decision = ""
                     st.session_state.xlsx = build_workbook(result, TEMPLATE_BYTES)
                     st.session_state.result = result
+                    st.session_state.draft_context = {
+                        "prompt": prompt, "catalog": parsed["catalog"].dataframe, "product": product,
+                    }
                     st.session_state.draft_generation = st.session_state.get("draft_generation", 0) + 1
             except ValidationError:
                 st.error("Модель вернула ответ в неверном формате. Попробуйте сформировать черновик ещё раз.")
@@ -252,6 +260,8 @@ if "reviews" in st.session_state:
 if "result" in st.session_state:
     result = st.session_state.result
     st.subheader("Предпросмотр")
+    if st.session_state.pop("revision_notice", False):
+        st.success("Разметка пересобрана и прошла повторную проверку. Можно скачать обновлённый Excel.")
     event_rows = [
         {"Имя события": e.event_name, "Когда срабатывает": e.trigger, "Параметры": e.dimensions,
          "Статус": "Проверка пройдена" if e.check == "OK" else "Нужно уточнить"}
@@ -264,7 +274,7 @@ if "result" in st.session_state:
         if not result.risks:
             st.info("Рисков для ручного уточнения нет.")
         else:
-            st.caption("Сохранённые решения появятся на листе «Риски». Пустые поля можно заполнить позже.")
+            st.caption("Заполните известные решения и нажмите «Применить к разметке». Остальные вопросы останутся открытыми.")
             generation = st.session_state.get("draft_generation", 0)
             with st.form("risk_decisions_form"):
                 decisions = []
@@ -280,16 +290,58 @@ if "result" in st.session_state:
                         placeholder="Например, отправлять событие после успешного сохранения формы.",
                         key=f"risk_decision_{generation}_{index}",
                     ))
-                if st.form_submit_button("Сохранить решения в Excel"):
-                    updated = result.model_copy(deep=True)
-                    for risk, decision in zip(updated.risks, decisions, strict=True):
-                        risk.analyst_decision = decision.strip()
+                apply_decisions = st.form_submit_button("Применить к разметке")
+            if apply_decisions:
+                submitted = [
+                    {"requirement_id": risk.requirement_id, "question": risk.problem, "decision": decision.strip()}
+                    for risk, decision in zip(result.risks, decisions, strict=True) if decision.strip()
+                ]
+                context = st.session_state.get("draft_context")
+                if not submitted:
+                    st.info("Укажите хотя бы одно решение.")
+                elif not context:
+                    st.warning("Сформируйте черновик заново, чтобы применить решения.")
+                else:
+                    st.session_state.pop("revision_reviews", None)
+                    combined = {
+                        (item["requirement_id"], item["question"]): item
+                        for item in st.session_state.get("risk_decisions", []) + submitted
+                    }
+                    all_decisions = list(combined.values())
+                    revision_prompt = build_risk_revision_prompt(
+                        context["prompt"], [event.model_dump() for event in result.events], all_decisions,
+                    )
+                    stage = st.empty()
                     try:
-                        st.session_state.xlsx = build_workbook(updated, TEMPLATE_BYTES)
-                        st.session_state.result = updated
-                        st.success("Решения сохранены. Обновлённый Excel готов к скачиванию.")
-                    except ValueError as exc:
+                        updated, reviews = generate_reviewed_result(
+                            api_key=secret("OPENROUTER_API_KEY"), model=model,
+                            review_model=secret("OPENROUTER_REVIEW_MODEL") or model,
+                            prompt=revision_prompt, catalog=context["catalog"],
+                            on_stage=stage.info, product=context["product"],
+                        )
+                        if updated is None:
+                            st.session_state.revision_reviews = reviews
+                        else:
+                            for risk in updated.risks:
+                                risk.analyst_decision = ""
+                            st.session_state.xlsx = build_workbook(updated, TEMPLATE_BYTES)
+                            st.session_state.result = updated
+                            st.session_state.reviews = reviews
+                            st.session_state.risk_decisions = all_decisions
+                            st.session_state.draft_generation = generation + 1
+                            st.session_state.revision_notice = True
+                            st.rerun()
+                    except ValidationError:
+                        st.error("Модель вернула ответ в неверном формате. Попробуйте применить решения ещё раз.")
+                    except (OpenRouterError, ValueError) as exc:
                         st.error(str(exc))
+                    finally:
+                        stage.empty()
+            if "revision_reviews" in st.session_state:
+                review = st.session_state.revision_reviews[-1]
+                st.warning(f"Обновление не прошло проверку ({review.score} из 100). Для скачивания доступна предыдущая версия.")
+                for remark in dict.fromkeys(review.blockers + review.feedback):
+                    st.text(remark)
     filename = f"разметка_{normalize_feature_filename(feature)}_черновик.xlsx"
     st.download_button("Скачать XLSX", data=st.session_state.xlsx, file_name=filename, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True)
     st.caption("Трекинг-план остаётся черновиком до согласования аналитиком.")

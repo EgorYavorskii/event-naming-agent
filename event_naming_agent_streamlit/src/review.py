@@ -25,6 +25,9 @@ REVIEW_PROMPT = """Ты — независимый тестировщик тре
 - duplicates (0–10): учтены дубли внутри плана и совпадения с каталогом.
 - risks (0–10): неопределённости отражены в рисках и помечены в соответствующих событиях.
 Нерешённый вопрос, честно вынесенный в риски, сам по себе не является дефектом.
+При пересборке проверь, что решения аналитика применены к полям и составу событий.
+Критический дефект — решение проигнорировано либо только записано в риски. Если применению мешает
+неполнота ответа или обязательное правило, проверь, что конкретная причина отмечена как открытый риск.
 В blockers перечисляй критические дефекты: пропущенный ключевой сценарий, запрещённые данные,
 непомеченные дубли и существенные ошибки, из-за которых событие нельзя реализовать по БТ.
 В feedback укажи конкретные исправления со ссылкой на пункт БТ или имя события. При сумме ниже 90
@@ -57,6 +60,7 @@ def generate_reviewed_result(
     prompt: str,
     catalog,
     on_stage: Callable[[str], None],
+    product: str | None = None,
 ) -> tuple[AgentResponse | None, list[Review]]:
     reviews: list[Review] = []
     revision = ""
@@ -70,6 +74,9 @@ def generate_reviewed_result(
             raise OpenRouterError(draft.blocked_reason or "Агент не смог подготовить разметку по этим требованиям.")
         if not draft.events:
             revision += "\n\nПоследний черновик не содержал событий. Выдели события из БТ и верни полный план."
+            continue
+        if product is not None and any(event.product != product for event in draft.events):
+            revision += f"\n\nВ каждом событии укажи Product {product} и согласуй с ним имя события."
             continue
         draft = validate_agent_result(draft, catalog)
 
@@ -91,5 +98,5 @@ def generate_reviewed_result(
             f"Предыдущий план: {draft_text}"
         )
     if not reviews:
-        raise OpenRouterError("За три попытки агент не сформировал план с событиями.")
+        raise OpenRouterError("За три попытки агент не сформировал план с событиями для выбранного продукта.")
     return None, reviews
