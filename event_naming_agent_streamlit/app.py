@@ -82,6 +82,13 @@ def LLM(**kwargs):
         return mock_llm(**kwargs)
     return call_openrouter(**kwargs, fallback_model=secret("OPENROUTER_FALLBACK_MODEL"))
 
+
+def export_changes(result, decisions=()):
+    changes = [event for event in result.events if not event.catalog_unchanged]
+    if not changes:
+        return None
+    return build_workbook(result.model_copy(update={"events": changes}), TEMPLATE_BYTES, list(decisions))
+
 ss = st.session_state
 ss.setdefault("regulation_text", DEFAULT_REGULATION_TEXT)
 ss.setdefault("regulation_editor", ss.regulation_text)
@@ -604,7 +611,7 @@ with work_tab:
                             ss.decision_drafts = {}
                             ss.draft = {
                                 "fp": fingerprint, "result": result, "reviews": reviews,
-                                "xlsx": build_workbook(result, TEMPLATE_BYTES),
+                                "xlsx": export_changes(result),
                                 "version": ss.version_counter, "origin": "первичный черновик",
                                 "prompt": prompt, "applied": [], "answers": current_answers,
                             }
@@ -645,7 +652,7 @@ with work_tab:
                           help="Вернуться к уточнениям. Черновик сохранится, пока вводные не изменились.")
             if draft_fresh:
                 with next_column:
-                    st.button("Далее: решения и Excel →", type="primary", width="stretch", key="next_3",
+                    st.button("Далее: результаты →", type="primary", width="stretch", key="next_3",
                               on_click=go, args=(4,))
 
     # Шаг 4
@@ -665,9 +672,8 @@ with work_tab:
 
         with st.container(border=True, key="card_result"):
             html(ui.step_header_html(
-                4, "Решения по рискам и Excel",
-                "Проверьте события, примите решения по рискам и скачайте файл. Excel остаётся черновиком "
-                "до согласования аналитиком.",
+                4, "События и решения по рискам",
+                "Существующие события можно использовать из каталога. Для новых событий и расширений доступен Excel.",
             ))
             inputs_summary()
             html(ui.meta_html(
@@ -680,7 +686,8 @@ with work_tab:
             if notice:
                 st.success(
                     f"Решения применены. Разметка пересобрана и прошла повторную проверку: {notice['score']} из 100. "
-                    f"Обновлённый Excel (версия {version}) — кнопка «Скачать» внизу этого шага.",
+                    + (f"Обновлённый Excel (версия {version}) доступен внизу." if draft["xlsx"] is not None
+                       else "Существующие события перечислены ниже."),
                     icon=":material/check_circle:",
                 )
             if revision_failure:
@@ -705,16 +712,27 @@ with work_tab:
             tabs = st.tabs(tab_names)
 
             with tabs[0]:
+                already_catalogued = [event for event in result.events if event.catalog_unchanged]
+                if already_catalogued:
+                    st.success("Эти события уже есть в каталоге:")
+                    for event in already_catalogued:
+                        st.markdown(f"- `{event.event_name}` · {event.trigger}")
+                        if event.dimensions:
+                            st.caption(f"Параметры: {event.dimensions}")
                 st.caption(
                     "«Готово» — автоматические проверки пройдены. Это ещё не согласование: строки «Проверить» "
                     "посмотрите первыми."
                 )
                 for number, event in enumerate(result.events, 1):
+                    if event.catalog_unchanged:
+                        continue
                     status_label, reason = row_status(event.check)
                     with st.container(border=True, key=f"event_v{version}_{number}"):
                         mark = "✓ Готово" if status_label == "Готово" else "! Проверить"
                         html(ui.meta_html(f"Событие {number} · п. {event.requirement_id} · {mark}"))
                         st.markdown(f"`{event.event_name}`")
+                        if event.reuses_catalog_event:
+                            st.caption("Расширение параметров существующего события")
                         st.markdown(f"**Когда отправляется событие.** {event.trigger}")
                         st.markdown(
                             "**Параметры события.** "
@@ -737,7 +755,7 @@ with work_tab:
 
             with tabs[1]:
                 if not result.risks:
-                    st.success("Открытых рисков нет. Можно скачивать Excel.", icon=":material/check_circle:")
+                    st.success("Открытых рисков нет.", icon=":material/check_circle:")
                 else:
                     st.markdown(
                         "Впишите решения, которые уже известны, и нажмите «Применить к разметке». "
@@ -825,7 +843,7 @@ with work_tab:
                                     ss.decision_drafts = {}
                                     ss.draft = {
                                         **draft, "result": updated, "reviews": reviews,
-                                        "xlsx": build_workbook(updated, TEMPLATE_BYTES, all_decisions),
+                                        "xlsx": export_changes(updated, all_decisions),
                                         "version": ss.version_counter, "origin": "после решений по рискам",
                                         "applied": all_decisions,
                                     }
@@ -853,16 +871,15 @@ with work_tab:
                 st.caption("В этой версии нет решений, которые не прошли повторную проверку.")
             else:
                 download_label = f"Скачать Excel (версия {version})"
-            st.download_button(
-                download_label, data=draft["xlsx"],
-                file_name=excel_filename(draft["fp"].feature, normalize_feature_filename), mime=XLSX_MIME,
-                type="secondary" if typed_any else "primary", width="stretch", icon=":material/download:",
-                key=f"download_v{version}",
-            )
-            st.caption(
-                "Листы Events и Риски. «OK» в столбце «Проверка» значит, что автоматические проверки пройдены, "
-                "а не что разметка согласована."
-            )
+            if draft["xlsx"] is not None:
+                st.download_button(
+                    download_label, data=draft["xlsx"],
+                    file_name=excel_filename(draft["fp"].feature, normalize_feature_filename), mime=XLSX_MIME,
+                    type="secondary" if typed_any else "primary", width="stretch", icon=":material/download:",
+                    key=f"download_v{version}",
+                )
+            else:
+                st.info("Все события уже есть в каталоге. Excel для изменений не требуется.")
             st.button("← Назад: черновик и проверка", key="back_4", on_click=go, args=(3,),
                       help="Вернуться к шагу 3. Введённые решения по рискам сохранятся.")
 

@@ -65,11 +65,36 @@ def validate_inputs(bt_text: str, regulation_text: str, catalog: pd.DataFrame) -
     return report
 
 
-def _existing_event_names(catalog: pd.DataFrame) -> set[str]:
+def _catalog_events(catalog: pd.DataFrame) -> dict[str, dict]:
     candidates = [c for c in catalog.columns if str(c).strip().lower() in {"event name", "event_name", "событие", "имя события"}]
     if not candidates:
-        return set()
-    return {str(v).strip().lower() for v in catalog[candidates[0]].dropna() if str(v).strip()}
+        return {}
+    return {
+        str(row[candidates[0]]).strip().lower(): row
+        for row in catalog.fillna("").to_dict("records") if str(row[candidates[0]]).strip()
+    }
+
+
+def _extend_catalog_dimensions(existing: str, proposed: list[str]) -> str:
+    dimensions: dict[int, str] = {}
+    for item in existing.split(";"):
+        match = DIMENSION_PATTERN.fullmatch(item.strip())
+        if match and not find_sensitive_references(match[2]):
+            dimensions[int(match[1])] = match[2]
+    for item in proposed:
+        match = DIMENSION_PATTERN.fullmatch(item)
+        if not match or match[2] in dimensions.values():
+            continue
+        slot = int(match[1])
+        if slot in dimensions:
+            family = range(1, 11) if slot <= 10 else range(11, 21)
+            slot = next((number for number in family if number not in dimensions), 0)
+        if slot:
+            dimensions[slot] = match[2]
+        else:
+            # Keep the collision visible for validation instead of dropping a requested parameter.
+            return "; ".join(dict.fromkeys([*(f"dimension_{n}={v}" for n, v in sorted(dimensions.items())), *proposed]))
+    return "; ".join(f"dimension_{number}={name}" for number, name in sorted(dimensions.items()))
 
 
 def validate_agent_result(
@@ -79,11 +104,10 @@ def validate_agent_result(
 ) -> AgentResponse:
     """Проверяет черновик по регламенту и каталогу.
 
-    confirmed_reuse — имена событий из каталога, для которых аналитик в решении по риску
-    разрешил использовать существующее событие. Только для них флаг reuses_catalog_event
-    снимает пометку о дубле; без решения человека дубль всегда остаётся риском.
+    Переиспользование сохраняет идентичность, триггер и существующую схему параметров.
+    confirmed_reuse поддерживает ранее сохранённые решения аналитика.
     """
-    existing = _existing_event_names(catalog)
+    existing = _catalog_events(catalog)
     seen: set[str] = set()
     unique_risks: dict[tuple[str, str], RiskDraft] = {}
     def norm(text: str) -> str:
@@ -111,6 +135,70 @@ def validate_agent_result(
 
     for event in result.events:
         problems: list[str] = []
+        record = existing.get(event.event_name)
+        catalog_trigger = str(record.get("Trigger", "")).strip() if record else ""
+        identity_matches = bool(record) and all(
+            field not in record or str(record[field]).strip() == getattr(event, field.lower())
+            for field in ("Product", "Screen", "Object", "Action")
+        )
+        reuse_confirmed = identity_matches and (
+            (bool(catalog_trigger) and norm(event.trigger) == norm(catalog_trigger))
+            or (event.reuses_catalog_event and event.event_name in confirmed_reuse)
+        )
+        event.reuses_catalog_event = reuse_confirmed
+        event.catalog_unchanged = False
+        if reuse_confirmed and catalog_trigger:
+            event.trigger = catalog_trigger
+        items = [item.strip() for item in event.dimensions.split(";") if item.strip()]
+        parameter_risks = [
+            risk for risk in result.risks
+            if risk.event_name == event.event_name and risk.type == "Неполнота"
+            and re.search(r"(каталог.*не содерж|не хватает.*параметр|отсутств.*dimension)",
+                          risk.problem, re.IGNORECASE)
+        ]
+        forbidden = find_sensitive_references(" ".join([
+            event.dimensions, *(risk.agent_suggestion for risk in parameter_risks),
+        ]))
+        if forbidden:
+            items = [item for item in items if not find_sensitive_references(item)]
+            add_risk(
+                "", "Расхождение с регламентом",
+                "Каким разрешённым параметром заменить исключённые данные: " + ", ".join(forbidden) + "?",
+                "Оставить только разрешённые параметры.", owner="Информационная безопасность",
+            )
+        if reuse_confirmed:
+            suggested = [
+                match for risk in parameter_risks
+                for match in re.findall(r"\bdimension_\d+=[a-z][a-z0-9_]*\b", risk.agent_suggestion)
+                if not find_sensitive_references(match)
+            ]
+            extended = _extend_catalog_dimensions(str(record.get("Dimensions", "")), items + suggested)
+            invalid = [item for item in items if not DIMENSION_PATTERN.fullmatch(item)]
+            event.dimensions = "; ".join(filter(None, [extended, *invalid]))
+            original = _extend_catalog_dimensions(str(record.get("Dimensions", "")), [])
+            event.catalog_unchanged = event.dimensions == original
+        elif forbidden:
+            event.dimensions = "; ".join(items)
+        if reuse_confirmed and event.event_name not in seen:
+            resolved_parameters = {
+                match[2] for item in event.dimensions.split(";")
+                if (match := DIMENSION_PATTERN.fullmatch(item.strip()))
+            }
+            def resolved_catalog_risk(risk: RiskDraft) -> bool:
+                if risk.event_name != event.event_name:
+                    return False
+                if risk.type == "Возможный дубль":
+                    return True
+                names = set(re.findall(r"dimension_\d+=([a-z][a-z0-9_]*)", risk.agent_suggestion))
+                allowed = {name for name in names if not find_sensitive_references(name)}
+                return risk in parameter_risks and bool(names) and allowed <= resolved_parameters
+            result.risks = [
+                risk for risk in result.risks
+                if not resolved_catalog_risk(risk)
+            ]
+            if re.fullmatch(r"Требует согласования:\s*(возможный дубль(?: события)?|дубль(?: события)?)\.?",
+                            event.check.strip(), flags=re.IGNORECASE):
+                event.check = STATUS_OK
         expected = "_".join(part for part in (event.product, event.screen, event.object, event.action) if part)
         if not EVENT_PATTERN.fullmatch(event.event_name):
             problems.append("имя события нарушает формат: только a-z, 0-9 и _, начало с буквы, до 100 символов")
@@ -142,13 +230,11 @@ def validate_agent_result(
             problems.append("не описано, когда отправляется событие")
 
         in_catalog = bool(event.event_name) and event.event_name in existing
-        reuse_confirmed = in_catalog and event.reuses_catalog_event and event.event_name in confirmed_reuse
-        if not reuse_confirmed:
-            event.reuses_catalog_event = False
         is_duplicate = bool(event.event_name) and (
             (in_catalog and not reuse_confirmed) or event.event_name in seen
         )
         if is_duplicate:
+            event.catalog_unchanged = False
             add_risk(
                 event.requirement_id, "Возможный дубль",
                 f"Использовать существующее событие {event.event_name} или описать, чем отличается новое?",
@@ -158,7 +244,10 @@ def validate_agent_result(
         seen.add(event.event_name)
 
         reasons: list[str] = []
+        if forbidden:
+            reasons.append("запрещённые данные исключены из параметров")
         if problems:
+            event.catalog_unchanged = False
             reasons.extend(problems)
             add_risk(
                 event.requirement_id, "Расхождение с регламентом",
@@ -178,4 +267,8 @@ def validate_agent_result(
             event.check = STATUS_NEEDS_REVIEW + ": " + "; ".join(dict.fromkeys(reasons))
         else:
             event.check = STATUS_OK
+    for number, risk in enumerate(result.risks, 1):
+        risk.number = number
+        if find_sensitive_references(risk.agent_suggestion):
+            risk.agent_suggestion = "Исключить запрещённые данные из параметров."
     return result

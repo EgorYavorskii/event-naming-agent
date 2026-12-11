@@ -59,8 +59,9 @@ class EventDraft(BaseModel):
     comment: str = ""
     reuses_catalog_event: bool = Field(
         False,
-        description="true только если аналитик в решении по риску прямо поручил использовать существующее событие из каталога.",
+        description="true для существующего события с тем же смыслом и моментом отправки, в том числе при добавлении параметров.",
     )
+    catalog_unchanged: bool = False
 
 
 class RiskDraft(BaseModel):

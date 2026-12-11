@@ -112,7 +112,7 @@ def test_decision_changes_trigger_closes_risk_and_reaches_xlsx(first_draft, mate
     assert APPLIED_PREFIX + DECISION in decisions_column
 
 
-def test_forbidden_data_in_decision_fails_recheck(first_draft, materials):
+def test_forbidden_data_in_decision_is_excluded_and_reported(first_draft, materials):
     result = first_draft["result"]
     texts = ["Передавать номер телефона клиента в параметрах" if "повтор" in r.problem else "" for r in result.risks]
     decisions = decision_items(result.risks, texts)
@@ -121,19 +121,13 @@ def test_forbidden_data_in_decision_fails_recheck(first_draft, materials):
         [r.model_dump() for r in result.risks],
     )
     updated, reviews, _ = run(prompt, materials)
-    assert updated is None
-    assert len(reviews) == 3 and all(review.blockers for review in reviews)
+    assert updated is not None and reviews[-1].passed
+    assert all("client_phone" not in event.dimensions for event in updated.events)
+    assert any("исключённые данные" in risk.problem for risk in updated.risks)
 
 
-def test_reuse_of_catalog_event_needs_analyst_decision(first_draft, materials):
+def test_full_catalog_match_needs_no_analyst_decision(first_draft):
     result = first_draft["result"]
-    texts = ["Использовать существующее событие из каталога" if r.type == "Возможный дубль" else "" for r in result.risks]
-    decisions = decision_items(result.risks, texts)
-    prompt = build_risk_revision_prompt(
-        first_draft["prompt"], [e.model_dump() for e in result.events], model_decisions(decisions),
-        [r.model_dump() for r in result.risks],
-    )
-    with_decision, _, _ = run(prompt, materials, confirmed_reuse=confirmed_reuse_names(decisions))
-    assert not any(r.type == "Возможный дубль" for r in with_decision.risks)
-    without_confirmation, _, _ = run(prompt, materials)
-    assert any(r.type == "Возможный дубль" for r in without_confirmation.risks)
+    view = next(event for event in result.events if event.event_name == "credits_application_view")
+    assert view.reuses_catalog_event and view.catalog_unchanged
+    assert not any(r.type == "Возможный дубль" and r.event_name == view.event_name for r in result.risks)

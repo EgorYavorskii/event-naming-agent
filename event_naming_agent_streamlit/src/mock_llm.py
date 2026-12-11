@@ -225,11 +225,14 @@ def _base_plan(prompt: str) -> tuple[list[dict], list[dict], list[tuple[str, str
         if name in events:
             events[name]["requirement_id"] += f", {req_id}"
             continue
+        dimensions = catalog_dims.get(name, "")
+        if match and "сегмент клиента" in text.lower() and "client_segment" not in dimensions:
+            dimensions = "; ".join(filter(None, [dimensions, "dimension_2=client_segment"]))
         events[name] = {
             "requirement_id": req_id, "event_name": name, "product": product, "screen": event_screen,
             "object": obj, "action": action, "trigger": trigger,
-            "dimensions": catalog_dims.get(name, "") if name in catalog_dims else "",
-            "check": STATUS_OK, "comment": "", "reuses_catalog_event": False,
+            "dimensions": dimensions,
+            "check": STATUS_OK, "comment": "", "reuses_catalog_event": bool(match),
         }
         if "пин" in text.lower():
             pin_items.append((req_id, name))
