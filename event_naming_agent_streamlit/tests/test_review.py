@@ -18,6 +18,26 @@ FAIL = dict(PASS, coverage=24, feedback=["Уточнить сценарий 1"])
 
 
 class ReviewWorkflowTests(TestCase):
+    def test_empty_writer_and_reviewer_recover_without_losing_draft(self):
+        from unittest.mock import Mock
+
+        def response(content):
+            reply = Mock(ok=True, status_code=200)
+            reply.json.return_value = {"choices": [{"message": {"content": content}}]}
+            return reply
+
+        with patch("src.openrouter_client.requests.post", side_effect=[
+            response(None), response(DRAFT), response(""), response(PASS),
+        ]) as post:
+            result, reviews = generate_reviewed_result(
+                api_key="test", model="openrouter/free", review_model="openrouter/free",
+                prompt="[п. 1] Открытие формы", catalog=pd.DataFrame({"Event name": []}),
+                on_stage=lambda _: None, product="credits",
+            )
+        assert result.events[0].event_name == DRAFT["events"][0]["event_name"]
+        assert reviews[-1].passed and post.call_count == 4
+        assert "ЧЕРНОВИК ДЛЯ ПРОВЕРКИ" in post.call_args_list[-1].kwargs["json"]["messages"][1]["content"]
+
     def test_perfect_score_with_placeholder_or_real_blocker(self):
         perfect = dict(PASS, coverage=35)
         assert Review.model_validate(dict(perfect, blockers=["Нет критических замечаний."])).passed
@@ -30,7 +50,7 @@ class ReviewWorkflowTests(TestCase):
         with patch("src.review.time.monotonic", side_effect=[0, 0, 32, 49, 49]):
             result, reviews, calls = self.run_workflow([DRAFT, FAIL])
         assert result is None and len(reviews) == 1
-        assert [call.kwargs["timeout"] for call in calls] == [32, 18]
+        assert [call.kwargs["timeout"] for call in calls] == [36, 22]
 
     def run_workflow(self, responses, *, prompt="БТ", product=None):
         with patch("src.openrouter_client.call_openrouter", side_effect=responses) as call:

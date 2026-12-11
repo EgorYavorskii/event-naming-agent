@@ -8,6 +8,9 @@ from typing import Any
 import requests
 
 
+DEFAULT_FAST_MODEL = "google/gemma-4-26b-a4b-it:free"
+
+
 class OpenRouterError(RuntimeError):
     pass
 
@@ -16,11 +19,15 @@ class OpenRouterTimeout(OpenRouterError):
     pass
 
 
+class OpenRouterResponseError(OpenRouterError):
+    """Модель ответила, но результат нельзя использовать."""
+
+
 def _content_to_text(content: Any) -> str:
     if isinstance(content, str):
         return content
     if content is None:
-        raise OpenRouterError("Модель вернула пустой ответ. Повторите запрос или выберите другую бесплатную модель.")
+        raise OpenRouterResponseError("Модель вернула пустой ответ.")
     if isinstance(content, list):
         parts: list[str] = []
         for part in content:
@@ -34,8 +41,8 @@ def _content_to_text(content: Any) -> str:
                     parts.append(value["value"])
         if parts:
             return "\n".join(parts)
-        raise OpenRouterError("Модель вернула ответ без текстового JSON. Повторите запрос или выберите другую модель.")
-    raise OpenRouterError(f"Модель вернула неподдерживаемый формат ответа: {type(content).__name__}")
+        raise OpenRouterResponseError("В ответе модели нет текста с результатом.")
+    raise OpenRouterResponseError("Модель вернула ответ в неподдерживаемом формате.")
 
 
 def _extract_json(content: Any) -> dict[str, Any] | list[Any]:
@@ -46,7 +53,7 @@ def _extract_json(content: Any) -> dict[str, Any] | list[Any]:
         return content
     cleaned = _content_to_text(content).strip()
     if not cleaned:
-        raise OpenRouterError("Модель вернула пустой ответ. Повторите запрос или выберите другую бесплатную модель.")
+        raise OpenRouterResponseError("Модель вернула пустой ответ.")
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -58,12 +65,34 @@ def _extract_json(content: Any) -> dict[str, Any] | list[Any]:
             try:
                 return json.loads(cleaned[start : end + 1])
             except json.JSONDecodeError as exc:
-                raise OpenRouterError("Модель вернула повреждённый JSON. Повторите запрос.") from exc
-        raise OpenRouterError("Модель не вернула корректный JSON")
+                raise OpenRouterResponseError("Модель вернула повреждённый JSON.") from exc
+        raise OpenRouterResponseError("Модель не вернула корректный JSON.") from None
+
+
+def _read_completion(response) -> dict[str, Any] | list[Any]:
+    try:
+        data = response.json()
+        choice = data["choices"][0]
+        message = choice["message"]
+        if not isinstance(message, dict):
+            raise TypeError
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise OpenRouterResponseError("Сервис не вернул результат модели.") from exc
+    if choice.get("finish_reason") == "content_filter" or message.get("refusal"):
+        raise OpenRouterError("Модель отказалась обработать запрос. Проверьте текст требований.")
+    if choice.get("finish_reason") == "length":
+        raise OpenRouterResponseError("Модель исчерпала лимит ответа до формирования результата.")
+    content = message.get("parsed")
+    if not isinstance(content, (dict, list)):
+        content = message.get("content")
+    result = _extract_json(content)
+    if not isinstance(result, (dict, list)):
+        raise OpenRouterResponseError("Модель вернула ответ в неподдерживаемом формате.")
+    return result
 
 
 def call_openrouter(*, api_key: str, model: str, system_prompt: str, user_prompt: str, schema: dict[str, Any], timeout: float = 120,
-                    max_tokens: int | None = None) -> dict[str, Any] | list[Any]:
+                    max_tokens: int | None = None, fallback_model: str = "") -> dict[str, Any] | list[Any]:
     if not api_key:
         raise OpenRouterError("Не настроен OPENROUTER_API_KEY")
     payload = {
@@ -74,7 +103,7 @@ def call_openrouter(*, api_key: str, model: str, system_prompt: str, user_prompt
         ],
         "temperature": 0.1,
         "provider": {"sort": "latency"},
-        "reasoning": {"effort": "low"},
+        "reasoning": {"enabled": False},
         **({"max_tokens": max_tokens} if max_tokens else {}),
         "response_format": {
             "type": "json_schema",
@@ -83,51 +112,59 @@ def call_openrouter(*, api_key: str, model: str, system_prompt: str, user_prompt
     }
     deadline = time.monotonic() + timeout
 
-    def send(body: dict[str, Any]):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise requests.Timeout()
+    def send(body: dict[str, Any], remaining: float):
         return requests.post(
             "https://openrouter.ai/api/v1/chat/completions",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "HTTP-Referer": "https://streamlit.app", "X-Title": "Event Naming Agent"},
             json=body,
-            timeout=(min(5, remaining / 4), remaining * 0.75),
+            timeout=(min(4, remaining / 5), remaining * 0.8),
         )
 
-    try:
-        response = send(payload)
-        detail = response.text.lower() if response.status_code == 400 else ""
-        if any(reason in detail for reason in ("response_format", "json_schema", "schema", "reasoning")):
-            fallback = dict(payload)
-            fallback.pop("reasoning", None)
-            fallback["response_format"] = {"type": "json_object"}
-            fallback["messages"] = [
-                payload["messages"][0],
-                {"role": "user", "content": user_prompt + "\n\nJSON SCHEMA:\n" + json.dumps(schema, ensure_ascii=False)},
-            ]
-            response = send(fallback)
-    except requests.Timeout as exc:
-        raise OpenRouterTimeout("Модель не ответила за отведённое время. Попробуйте ещё раз.") from exc
-    except requests.RequestException as exc:
-        raise OpenRouterError("Не удалось связаться с OpenRouter. Попробуйте ещё раз.") from exc
-    if response.status_code == 429:
-        raise OpenRouterError("Исчерпан лимит бесплатной модели OpenRouter. Повторите позже.")
-    if not response.ok:
-        detail = response.text[:500]
-        raise OpenRouterError(f"OpenRouter вернул ошибку {response.status_code}: {detail}")
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise OpenRouterError("OpenRouter вернул ответ в неизвестном формате. Повторите запрос.") from exc
-    try:
-        choice = data["choices"][0]
-        message = choice["message"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise OpenRouterError("Ответ OpenRouter не содержит результата модели") from exc
-    if isinstance(message.get("parsed"), (dict, list)):
-        return message["parsed"]
-    content = message.get("content")
-    if content is None and message.get("refusal"):
-        raise OpenRouterError("Модель отказалась обработать запрос. Проверьте, что БТ содержит только обезличенные учебные данные.")
-    return _extract_json(content)
+    fallback = {key: value for key, value in payload.items() if key not in {"response_format", "reasoning"}}
+    if model == "openrouter/free":
+        default_fallback = DEFAULT_FAST_MODEL
+    elif model.endswith(":free"):
+        default_fallback = "openrouter/free"
+    else:
+        default_fallback = model
+    fallback["model"] = fallback_model or default_fallback
+    fallback["messages"] = [
+        payload["messages"][0],
+        {"role": "user", "content": user_prompt + "\n\nВерни только JSON по схеме:\n" + json.dumps(schema, ensure_ascii=False)},
+    ]
+    if max_tokens:
+        fallback["max_tokens"] = max_tokens * 2
+
+    last_error: OpenRouterError = OpenRouterTimeout("Модель не ответила вовремя.")
+    for index, body in enumerate((payload, fallback)):
+        remaining = deadline - time.monotonic()
+        if remaining < 1:
+            break
+        try:
+            response = send(body, min(remaining, timeout * 0.7) if index == 0 else remaining)
+            code = response.status_code
+            if code == 429:
+                # У того же маршрута повтор обычно снова упрётся в лимит.
+                if index == 0 and fallback["model"] != model:
+                    last_error = OpenRouterError("OpenRouter ограничил частоту запросов. Попробуйте позже.")
+                    continue
+                raise OpenRouterError("OpenRouter ограничил частоту запросов. Попробуйте позже.")
+            if code in {408, 502, 503, 504} or (
+                code in {400, 404} and index == 0
+                and (fallback["model"] != model or any(
+                    key in response.text.lower() for key in ("schema", "response_format", "reasoning", "provider", "endpoint")
+                ))
+            ):
+                last_error = OpenRouterResponseError(f"OpenRouter не смог выполнить запрос (HTTP {code}).")
+                continue
+            if not response.ok:
+                raise OpenRouterError(f"OpenRouter отклонил запрос (HTTP {code}).")
+            return _read_completion(response)
+        except requests.Timeout:
+            last_error = OpenRouterTimeout("Модель не ответила вовремя.")
+        except requests.RequestException:
+            last_error = OpenRouterResponseError("Не удалось связаться с OpenRouter.")
+        except OpenRouterResponseError as exc:
+            last_error = exc
+    raise last_error
 

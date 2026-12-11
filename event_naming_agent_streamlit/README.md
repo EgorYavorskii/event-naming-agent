@@ -43,8 +43,9 @@ streamlit run app.py
 
 ```toml
 OPENROUTER_API_KEY = "ваш ключ"
-OPENROUTER_MODEL = "openrouter/free"
-# OPENROUTER_REVIEW_MODEL = "openrouter/free"   # отдельная модель тестировщика
+OPENROUTER_MODEL = "google/gemma-4-26b-a4b-it:free"
+# OPENROUTER_REVIEW_MODEL = "google/gemma-4-26b-a4b-it:free"
+# OPENROUTER_FALLBACK_MODEL = "openrouter/free"
 ```
 
 Файл с секретами исключён из Git (`.gitignore`). В архив и репозиторий попадает только `secrets.toml.example`.
@@ -97,7 +98,6 @@ src/mock_llm.py            учебная имитация модели
 src/validators.py          проверки регламента и дублей
 src/excel_output.py        Excel по встроенному шаблону
 assets/                    регламент, каталог, шаблон, учебные БТ
-docs/design_review.md      дизайн-ревью и список изменений
 ```
 
 ## Важные ограничения

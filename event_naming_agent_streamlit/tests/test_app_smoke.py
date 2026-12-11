@@ -40,6 +40,7 @@ def test_step_two_accepts_no_questions_without_timing(monkeypatch):
     at.text_input(key="feature").set_value("Кредитная заявка")
     at.selectbox(key="product").select("credits")
     at.button(key="check_button").click().run()
+    at.button(key="find_questions").click().run()
     assert not at.exception
     messages = [item.value for item in at.success]
     assert any("Уточняющих вопросов нет" in message for message in messages)

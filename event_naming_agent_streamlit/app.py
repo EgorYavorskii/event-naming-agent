@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from src import ui
 from src.excel_output import build_workbook
 from src.mock_llm import MOCK_MODEL_NAME, mock_llm
-from src.openrouter_client import OpenRouterError, call_openrouter
+from src.openrouter_client import DEFAULT_FAST_MODEL, OpenRouterError, call_openrouter
 from src.parsers import (
     catalog_as_text,
     normalize_feature_filename,
@@ -59,7 +59,7 @@ EXAMPLE_BT_TEXT = (
     "При ошибке система показывает сообщение и оставляет пользователя на форме. Бизнес-требования не уточняют, "
     "нужен ли отдельный учёт повторной отправки после ошибки."
 )
-QUESTIONS_MAX_TOKENS = 900
+QUESTIONS_MAX_TOKENS = 1200
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
@@ -73,9 +73,14 @@ def secret(name: str, default: str = "") -> str:
 
 API_KEY = secret("OPENROUTER_API_KEY")
 DEMO = not API_KEY or secret("DEMO_MODE").strip().lower() in {"1", "true", "yes"}
-LLM = mock_llm if DEMO else call_openrouter
-MODEL = MOCK_MODEL_NAME if DEMO else secret("OPENROUTER_MODEL", "openrouter/free")
+MODEL = MOCK_MODEL_NAME if DEMO else (secret("OPENROUTER_MODEL") or DEFAULT_FAST_MODEL)
 REVIEW_MODEL = MOCK_MODEL_NAME if DEMO else (secret("OPENROUTER_REVIEW_MODEL") or MODEL)
+
+
+def LLM(**kwargs):
+    if DEMO:
+        return mock_llm(**kwargs)
+    return call_openrouter(**kwargs, fallback_model=secret("OPENROUTER_FALLBACK_MODEL"))
 
 ss = st.session_state
 ss.setdefault("regulation_text", DEFAULT_REGULATION_TEXT)
@@ -419,26 +424,6 @@ with work_tab:
                         "selected": relevance.selected, "skipped": relevance.skipped,
                     }
                     if report.ok:
-                        with st.status("Агент ищет, что нужно уточнить…", expanded=False) as status:
-                            try:
-                                found = cached_llm(
-                                    MODEL, SYSTEM_PROMPT,
-                                    build_questions_prompt(
-                                        feature_value, product_value, numbered_requirements_text(relevance.selected),
-                                        regulation_excerpt(ss.regulation_text),
-                                        catalog_as_text(EMBEDDED_CATALOG, product=product_value),
-                                    ),
-                                    QUESTIONS_MAX_TOKENS,
-                                )
-                                found.questions = filter_questions(found.questions)
-                                ss.questions = found
-                                status.update(label="Требования прочитаны", state="complete")
-                            except ValidationError:
-                                ss.questions_error = "модель вернула вопросы в неверном формате."
-                                status.update(label="Вопросы получить не удалось", state="error")
-                            except OpenRouterError as exc:
-                                ss.questions_error = str(exc)
-                                status.update(label="Вопросы получить не удалось", state="error")
                         ss.step = 2
                 st.rerun()
 
@@ -470,14 +455,32 @@ with work_tab:
                              on_change=store_input, args=("screenshot_note",))
                 html(ui.example_html("Кнопка «Отправить» становится активной после заполнения всех полей."))
 
-            if ss.get("questions_error"):
-                st.warning(
-                    "Проверка на уточнения не завершилась. " + ss.questions_error
-                    + " Можно продолжить и вернуться к неясным местам на шаге «Риски».",
-                    icon=":material/warning:",
-                )
-            elif questions is None:
-                st.info("Вопросы не запрошены. Вернитесь на шаг 1 и нажмите «Проверить требования».")
+            if questions is None:
+                failed = ss.get("questions_error")
+                if failed:
+                    st.info("Уточнения сейчас недоступны. Можно повторить запрос или перейти к черновику. Неясные места попадут в «Риски».")
+                else:
+                    st.caption("Уточнения необязательны. Можно сразу перейти к черновику.")
+                if st.button("Повторить поиск вопросов" if failed else "Найти уточняющие вопросы", key="find_questions"):
+                    with st.spinner("Проверяю, что нужно уточнить…"):
+                        question_text = numbered_requirements_text(selected)
+                        if note_value.strip():
+                            question_text += "\n\nОписание скриншотов:\n" + note_value.strip()
+                        try:
+                            found = cached_llm(
+                                MODEL, SYSTEM_PROMPT,
+                                build_questions_prompt(
+                                    feature_value, product_value, question_text, regulation_excerpt(ss.regulation_text),
+                                    catalog_as_text(EMBEDDED_CATALOG, product=product_value),
+                                ),
+                                QUESTIONS_MAX_TOKENS,
+                            )
+                            found.questions = filter_questions(found.questions)
+                            ss.questions = found
+                            ss.pop("questions_error", None)
+                        except (ValidationError, OpenRouterError, ValueError):
+                            ss.questions_error = True
+                    st.rerun()
             elif questions.status == "blocked":
                 st.warning(
                     (questions.blocked_reason or "Агент не нашёл в требованиях действий пользователя.")

@@ -168,13 +168,17 @@ def generate_reviewed_result(
             draft = AgentResponse.model_validate(call(
                 api_key=api_key, model=model, system_prompt=SYSTEM_PROMPT,
                 user_prompt=prompt + revision, schema=RESULT_JSON_SCHEMA,
-                timeout=min(32 if small_plan else 75, remaining_time()),
-                max_tokens=2600 if small_plan else 12000,
+                timeout=min(36 if small_plan else 75, remaining_time()),
+                max_tokens=3400 if small_plan else 12000,
             ))
         except OpenRouterTimeout:
             if reviews:
                 break
-            raise
+            raise OpenRouterTimeout("Модель не успела составить разметку. Попробуйте ещё раз.") from None
+        except openrouter_client.OpenRouterResponseError as exc:
+            if reviews:
+                break
+            raise OpenRouterError(f"Генерация не завершилась после запасного запроса. {exc}") from exc
         if draft.status == "blocked":
             raise OpenRouterError(draft.blocked_reason or "Агент не смог составить разметку по этим требованиям.")
         if not draft.events:
@@ -192,14 +196,18 @@ def generate_reviewed_result(
                 api_key=api_key, model=review_model, system_prompt=REVIEW_PROMPT,
                 user_prompt=f"{prompt}\n\nЧЕРНОВИК ДЛЯ ПРОВЕРКИ (JSON):\n{draft_text}",
                 schema=Review.model_json_schema(),
-                timeout=min(18 if small_plan else 42, remaining_time()),
-                max_tokens=700 if small_plan else 1800,
+                timeout=min(22 if small_plan else 42, remaining_time()),
+                max_tokens=1100 if small_plan else 1800,
             ))
             remaining_time()
         except OpenRouterTimeout:
             if reviews:
                 break
-            raise
+            raise OpenRouterTimeout("Разметка составлена, но тестировщик не успел её проверить. Попробуйте ещё раз.") from None
+        except openrouter_client.OpenRouterResponseError as exc:
+            if reviews:
+                break
+            raise OpenRouterError(f"Тестировщик не вернул оценку после запасного запроса. {exc}") from exc
         reviews.append(review)
         on_stage(Stage("passed" if review.passed else "failed", attempt, score=review.score,
                        reason=review.failure_reason))
