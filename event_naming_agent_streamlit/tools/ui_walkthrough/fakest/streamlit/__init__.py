@@ -60,6 +60,7 @@ def _emit(markup: str):
 
 
 def reset_render():
+    RENDERED.clear()
     _stack.clear()
     _stack.append([])
     _buttons_seen.clear()
@@ -302,8 +303,10 @@ def _label(label):
     return f'<label class="wlabel">{_h.escape(label)}</label>'
 
 
-def text_input(label, key=None, value="", placeholder=None, max_chars=None, help=None, **k):
+def text_input(label, key=None, value="", placeholder=None, max_chars=None, help=None, on_change=None, args=(), **k):
     kk = _wkey(key, label)
+    RENDERED.add(kk)
+    WIDGET_CALLBACKS[kk] = (on_change, args)
     session_state.setdefault(kk, value)
     v = session_state[kk]
     ph = f' placeholder="{_h.escape(placeholder)}"' if placeholder else ""
@@ -313,6 +316,7 @@ def text_input(label, key=None, value="", placeholder=None, max_chars=None, help
 
 def text_area(label, key=None, value="", height=None, on_change=None, args=(), placeholder=None, help=None, **k):
     kk = _wkey(key, label)
+    RENDERED.add(kk)
     session_state.setdefault(kk, value)
     v = session_state[kk]
     WIDGET_CALLBACKS[kk] = (on_change, args)
@@ -321,8 +325,10 @@ def text_area(label, key=None, value="", height=None, on_change=None, args=(), p
     return v
 
 
-def selectbox(label, options, index=0, key=None, format_func=str, placeholder=None, on_change=None, help=None, **k):
+def selectbox(label, options, index=0, key=None, format_func=str, placeholder=None, on_change=None, args=(), help=None, **k):
     kk = _wkey(key, label)
+    RENDERED.add(kk)
+    WIDGET_CALLBACKS[kk] = (on_change, args)
     if kk not in session_state:
         session_state[kk] = None if index is None else list(options)[index]
     v = session_state[kk]
@@ -334,6 +340,7 @@ def selectbox(label, options, index=0, key=None, format_func=str, placeholder=No
 
 def pills(label, options, selection_mode="single", key=None, on_change=None, args=(), **k):
     kk = _wkey(key, label)
+    RENDERED.add(kk)
     session_state.setdefault(kk, None)
     WIDGET_CALLBACKS[kk] = (on_change, args)
     v = session_state[kk]
@@ -342,8 +349,10 @@ def pills(label, options, selection_mode="single", key=None, on_change=None, arg
     return v
 
 
-def file_uploader(label, type=None, key=None, on_change=None, **k):
+def file_uploader(label, type=None, key=None, on_change=None, args=(), **k):
     kk = _wkey(key, label)
+    RENDERED.add(kk)
+    WIDGET_CALLBACKS[kk] = (on_change, args)
     session_state.setdefault(kk, None)
     v = session_state[kk]
     exts = ", ".join(t.upper() for t in (type or []))
@@ -394,6 +403,33 @@ def dataframe(df, hide_index=False, width="stretch", **k):
     rows = "".join("<tr>" + "".join(f"<td>{_h.escape(str(v))}</td>" for v in r) + "</tr>" for r in df.itertuples(index=False))
     LOG.append(("dataframe", df))
     _emit(f'<div data-testid="stDataFrame" class="df"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div>')
+
+
+CACHES: dict = {}
+RENDERED: set = set()
+PREV_RENDERED: set = set()
+
+
+def cache_data(func=None, **kw):
+    """Как st.cache_data: кэш живёт между прогонами скрипта и ключуется аргументами."""
+    def deco(f):
+        store = CACHES.setdefault(f.__name__, {})
+
+        def wrapper(*args):
+            key = repr(args)
+            if key not in store:
+                store[key] = f(*args)
+            return store[key]
+        return wrapper
+    return deco(func) if func else deco
+
+
+def cleanup_widgets():
+    """Как Streamlit: значение виджета, которого не было на экране в этом прогоне, удаляется."""
+    global PREV_RENDERED
+    for key in PREV_RENDERED - RENDERED:
+        session_state.pop(key, None)
+    PREV_RENDERED = set(RENDERED)
 
 
 WIDGET_CALLBACKS: dict = {}

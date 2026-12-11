@@ -55,8 +55,16 @@ def _product(prompt: str) -> str:
 
 
 def _requirements(prompt: str) -> list[tuple[str, str]]:
+    """Пункты вида «[п. N] текст» вместе со строками-продолжениями (подпункты с отступом)."""
     body = _section(prompt, "БИЗНЕС-ТРЕБОВАНИЯ", "\nРЕГЛАМЕНТ:")
-    return _REQ_LINE.findall(body)
+    items: list[tuple[str, str]] = []
+    for line in body.splitlines():
+        match = _REQ_LINE.match(line)
+        if match:
+            items.append((match.group(1), match.group(2)))
+        elif items and line.startswith("    "):
+            items[-1] = (items[-1][0], items[-1][1] + "\n" + line.strip())
+    return items
 
 
 def _catalog(prompt: str) -> list[dict[str, str]]:
@@ -144,20 +152,40 @@ def _triggers(button: str, revised: bool) -> dict[str, str]:
 
 
 def _classify(text: str) -> str | None:
-    lowered = text.lower()
+    lowered = text.lower().split("\n")[0]
     if _UNSPECIFIED.search(lowered):
         return None
     if "ошибк" in lowered:
         return "error"
     if "успеш" in lowered or "подтвержден" in lowered:
         return "success"
-    if "нажима" in lowered or "нажал" in lowered:
-        return "submit" if "форм" in lowered else "click"
+    if "чекбокс" in lowered or "галочк" in lowered:
+        return "select"
+    if "нажима" in lowered or "нажал" in lowered or "клик" in lowered:
+        return "submit" if re.search(r"(?<![а-яё])форм", lowered) else "click"
     if "выбира" in lowered or "выбрал" in lowered:
         return "select"
-    if "открыва" in lowered or "экран" in lowered or "появляется" in lowered or "показ" in lowered:
+    if any(word in lowered for word in ("открыва", "открыти", "экран", "появляется", "показ")):
         return "view"
     return None
+
+
+def _stems(text: str) -> set[str]:
+    return {word[:5] for word in re.findall(r"[а-яёa-z]{5,}", text.lower())}
+
+
+def _catalog_match(product: str, action: str, text: str, catalog: list[dict[str, str]]) -> dict[str, str] | None:
+    """Ищет в каталоге событие того же продукта и действия с похожим описанием."""
+    best, best_score = None, 0
+    quotes = {q.lower() for q in re.findall(r"[«“\"]([^»”\"]+)[»”\"]", text)}
+    for row in catalog:
+        if row.get("Product") != product or row.get("Action") != action:
+            continue
+        trigger = (row.get("Trigger") or "").lower()
+        score = len(_stems(text) & _stems(trigger)) + sum(3 for q in quotes if q in trigger)
+        if score > best_score:
+            best, best_score = row, score
+    return best if best_score >= 2 else None
 
 
 _OBJECTS = {"view": "", "submit": "form", "click": "button", "select": "option", "success": "", "error": ""}
@@ -179,23 +207,32 @@ def _base_plan(prompt: str) -> tuple[list[dict], list[dict], list[tuple[str, str
 
     events: dict[str, dict] = {}
     unspecified: list[tuple[str, str]] = []
+    pin_items: list[tuple[str, str]] = []
     for req_id, text in requirements:
         action = _classify(text)
         if action is None:
             if _UNSPECIFIED.search(text):
                 unspecified.append((req_id, text))
             continue
-        obj = _OBJECTS[action]
-        name = "_".join(part for part in (product, screen, obj, action) if part)
+        match = _catalog_match(product, action, text, catalog) if action in {"view", "click", "select"} else None
+        if match:
+            name, event_screen, obj = match["Event name"], match.get("Screen", ""), match.get("Object", "") or ""
+            trigger = match.get("Trigger", "") or triggers[action]
+        else:
+            obj, event_screen = _OBJECTS[action], screen
+            name = "_".join(part for part in (product, screen, obj, action) if part)
+            trigger = triggers[action]
         if name in events:
             events[name]["requirement_id"] += f", {req_id}"
             continue
         events[name] = {
-            "requirement_id": req_id, "event_name": name, "product": product, "screen": screen,
-            "object": obj, "action": action, "trigger": triggers[action],
+            "requirement_id": req_id, "event_name": name, "product": product, "screen": event_screen,
+            "object": obj, "action": action, "trigger": trigger,
             "dimensions": catalog_dims.get(name, "") if name in catalog_dims else "",
             "check": STATUS_OK, "comment": "", "reuses_catalog_event": False,
         }
+        if "пин" in text.lower():
+            pin_items.append((req_id, name))
 
     risks: list[dict] = []
     submit = next((e for e in events.values() if e["action"] in {"submit", "click"}), None)
@@ -218,6 +255,16 @@ def _base_plan(prompt: str) -> tuple[list[dict], list[dict], list[tuple[str, str
                 "problem": f"Какое решение принять по п. {req_id}: «{text.rstrip('.')}»?",
                 "agent_suggestion": "", "owner": "Продуктовый аналитик", "analyst_decision": "",
             })
+    if pin_items:
+        names = ", ".join(name for _, name in pin_items)
+        risks.append({
+            "number": 0, "requirement_id": ", ".join(req for req, _ in pin_items), "event_name": "",
+            "type": "Расхождение с регламентом",
+            "problem": f"Требования просят передавать ПИН клиента, а регламент это запрещает. "
+                       f"Исключить ПИН из параметров событий {names}?",
+            "agent_suggestion": "Не передавать ПИН клиента; оставить сегмент клиента и источник перехода.",
+            "owner": "Информационная безопасность", "analyst_decision": "",
+        })
     return list(events.values()), risks, requirements
 
 
@@ -233,6 +280,13 @@ def _apply_decision(events: list[dict], risks: list[dict], decision: dict, catal
     matching_risk = next((r for r in risks if r["problem"] == question), None)
     if matching_risk is None and _is_retry_question(question):
         matching_risk = next((r for r in risks if _is_retry_question(r["problem"])), None)
+
+    if (decision.get("risk_type") == "Расхождение с регламентом" or "ПИН" in question) and not find_sensitive_references(
+        text.replace("ПИН", "").replace("пин", "")
+    ) and any(word in lowered for word in ("не передава", "исключ", "убрать", "не добавля")):
+        if matching_risk:
+            risks.remove(matching_risk)
+        return
 
     if len(text.split()) < 3:
         if matching_risk:
@@ -396,7 +450,7 @@ def _review(prompt: str) -> dict:
 
 
 def mock_llm(*, api_key: str = "", model: str = "", system_prompt: str, user_prompt: str,
-             schema: dict, timeout: int = 0) -> dict:
+             schema: dict, timeout: int = 0, max_tokens: int | None = None) -> dict:
     """Совместима по сигнатуре с call_openrouter."""
     if system_prompt == REVIEW_PROMPT:
         return _review(user_prompt)

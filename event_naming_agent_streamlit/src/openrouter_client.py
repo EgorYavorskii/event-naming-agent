@@ -54,7 +54,8 @@ def _extract_json(content: Any) -> dict[str, Any]:
         raise OpenRouterError("Модель не вернула корректный JSON")
 
 
-def call_openrouter(*, api_key: str, model: str, system_prompt: str, user_prompt: str, schema: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
+def call_openrouter(*, api_key: str, model: str, system_prompt: str, user_prompt: str, schema: dict[str, Any], timeout: int = 120,
+                    max_tokens: int | None = None) -> dict[str, Any]:
     if not api_key:
         raise OpenRouterError("Не настроен OPENROUTER_API_KEY")
     payload = {
@@ -64,6 +65,7 @@ def call_openrouter(*, api_key: str, model: str, system_prompt: str, user_prompt
             {"role": "user", "content": user_prompt + "\n\nJSON SCHEMA:\n" + json.dumps(schema, ensure_ascii=False)},
         ],
         "temperature": 0.1,
+        **({"max_tokens": max_tokens} if max_tokens else {}),
         "response_format": {
             "type": "json_schema",
             "json_schema": {"name": "event_naming_response", "strict": True, "schema": schema},

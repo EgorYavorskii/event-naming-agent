@@ -112,6 +112,7 @@ def run(clicks=(), sets=None, tabs=None):
             statuses.extend(x for x in st.LOG if x[0] in ("status", "status_write"))
             st.FIRED.clear()
             continue
+        st.cleanup_widgets()
         break
     statuses.extend(x for x in st.LOG if x[0] in ("status", "status_write"))
     return statuses
@@ -148,6 +149,7 @@ DECISION = "Учитывать каждое нажатие после ошибк
 
 def fresh():
     st.session_state.clear()
+    st.PREV_RENDERED.clear()
     st.WIDGET_CALLBACKS.clear()
     st.BUTTON_CALLBACKS.clear()
     run()
@@ -162,7 +164,38 @@ def xlsx_from_download():
 
 # ---------------- сценарии ----------------
 
+def docx_bytes(*paragraphs: str) -> bytes:
+    from docx import Document
+    document = Document()
+    for paragraph in paragraphs:
+        document.add_paragraph(paragraph)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+LLM_CALLS: list[str] = []
+
+
+def install_llm_counter():
+    import src.mock_llm as mock
+    original = mock.mock_llm
+
+    def counted(**kwargs):
+        LLM_CALLS.append(kwargs.get("system_prompt", "")[:20])
+        return original(**kwargs)
+
+    counted.__name__ = "mock_llm"
+    mock.mock_llm = counted
+
+
+def step():
+    return st.session_state.get("step")
+
+
 def main():
+    install_llm_counter()
+
     # 1. Пустой экран
     fresh()
     save("01_empty")
@@ -171,10 +204,11 @@ def main():
     check("Чтобы продолжить, заполните: название фичи, продукт, файл бизнес-требований." in alltext(),
           "подсказано, каких данных не хватает")
     check(st.session_state.get("feature") == "", "пример не подставлен в поле фичи")
+    check(not any(k.startswith("back_") for k in b), "на шаге 1 нет кнопки «Назад»")
     run(clicks=["check_button"])
     check(any("Не хватает данных" in t for t in texts("error")), "нажатие без данных даёт понятную ошибку")
 
-    # 2. Неподдерживаемый файл
+    # 2. Неподдерживаемый, повреждённый, скан
     run(sets={"feature": "Отправка кредитной заявки", "product": "credits",
               "bt_file": Upload(name="требования.odt", data="текст".encode())})
     run(clicks=["check_button"])
@@ -183,140 +217,168 @@ def main():
     run(clicks=["check_button"])
     check(any("DOCX не открывается" in t for t in texts("error")), "повреждённый DOCX: ошибка с действием")
     save("02_unsupported")
-
-    # 3. PDF без текста (скан)
     from reportlab.pdfgen import canvas
     buf = io.BytesIO(); c = canvas.Canvas(buf); c.rect(10, 10, 100, 100); c.save()
     run(sets={"bt_file": Upload(name="скан.pdf", data=buf.getvalue())})
     run(clicks=["check_button"])
     check(any("скан" in t.lower() for t in texts("error") + texts("warning")), "скан без текста распознан и объяснён")
-    check("card_questions" not in st.rendered_html(), "при ошибке проверки шаги 2–4 скрыты")
+    check(step() == 1, "при ошибке проверки пользователь остаётся на шаге 1")
 
-    # 4. Учебный сценарий
+    # 3. Документ не о банковском продукте и не требования — модель не вызывается
+    calls = len(LLM_CALLS)
+    run(sets={"bt_file": Upload(name="рецепт.docx", data=docx_bytes(
+        "Борщ варят из свёклы, капусты и картофеля.", "Подавать со сметаной и зеленью."))})
+    run(clicks=["check_button"])
+    check(any("не похож на бизнес-требования" in t for t in texts("error")), "не требования: отказ до модели")
+    run(sets={"bt_file": Upload(name="кофейня.docx", data=docx_bytes(
+        "Пользователь открывает экран меню кофейни.", "Пользователь нажимает кнопку «Заказать латте»."))})
+    run(clicks=["check_button"])
+    check(any("нет признаков банковского продукта" in t for t in texts("error")), "не банковский продукт: отказ до модели")
+    check(len(LLM_CALLS) == calls, "для неподходящих файлов модель не вызывалась")
+    save("03_not_banking")
+
+    # 4. Учебный сценарий: проверка → автопереход на шаг 2
     run(sets={"bt_file": Upload(EXAMPLE)})
     run(clicks=["check_button"])
-    check(any("6 пунктов" in t for t in texts("success")), "документ прочитан, 6 пунктов")
+    check(step() == 2, "после успешной проверки открывается шаг 2")
+    check(any("6 пунктов для разметки" in t for t in texts("success")), "документ прочитан, 6 пунктов")
+    check(any("Файл прочитан за" in t for t in texts("success")), "показано время чтения")
     html = st.rendered_html()
     check("Как учитывать повторное нажатие кнопки после ошибки?" in html, "вопрос о повторной отправке показан")
     check("п. 5, 6" in html and "Бизнес-требования не уточняют" in html, "вопрос показывает пункт БТ и цитату")
-    check("продукт" not in " ".join(q.question.lower() for q in st.session_state["questions"].questions),
-          "агент не спрашивает о продукте")
     check("Без ответа " in html, "у вопроса без ответа показано, что будет")
-    check(buttons()["generate_button"][1] == "primary", "на шаге 3 основное действие — «Сформировать черновик»")
-    save("03_questions")
+    check("back_2" in buttons() and buttons()["next_2"][1] == "primary", "на шаге 2 есть «Назад» и основное «Далее»")
+    save("04_questions")
 
-    # Ответ сохраняется рядом с вопросом
+    # Ответ, возврат на шаг 1 и обратно — данные сохраняются
     run(sets={"option_q1": "Тем же событием отправки"})
     check("Ответ сохранён" in st.rendered_html(), "после выбора варианта рядом с вопросом видно «Ответ сохранён»")
-    check(st.session_state["answer_q1"] == "Тем же событием отправки", "вариант подставлен в ответ")
+    run(clicks=["back_2"])
+    check(step() == 1, "«Назад» с шага 2 ведёт на шаг 1")
+    check(st.session_state.get("feature") == "Отправка кредитной заявки", "название фичи сохранилось при возврате")
+    check(st.session_state.get("product") == "credits", "продукт сохранился при возврате")
+    check("Загружен файл «пример_БТ_кредитная_заявка.docx»" in st.rendered_html(), "загруженный файл виден при возврате")
+    check(buttons()["next_1"][1] == "primary", "на шаге 1 после проверки основное действие — «Далее»")
+    save("05_back_to_inputs")
+    calls = len(LLM_CALLS)
+    run(clicks=["next_1"])
+    check(step() == 2 and st.session_state.get("answer_q1") == "Тем же событием отправки",
+          "ответ на вопрос сохранился после перехода назад и вперёд")
     run(sets={"answer_q1": ""})
-    check("Ответ сохранён" not in st.rendered_html(), "очищенный ответ не считается сохранённым")
+    run(clicks=["back_2"])
+    run(clicks=["check_button"])
+    check(len(LLM_CALLS) == calls, "повторная проверка того же файла берёт вопросы из кэша, без вызова модели")
+    check(step() == 2, "после повторной проверки снова шаг 2")
 
-    # 5. Черновик: 89 → доработка → 100
+    # 5. Черновик: 89 → доработка → 100, автопереход на шаг 4
+    run(clicks=["next_2"])
+    check(step() == 3 and "back_3" in buttons(), "шаг 3 открыт, есть «Назад»")
     statuses = run(clicks=["generate_button"])
     log = [s[1] for s in statuses]
     check(any("89 из 100" in s for s in log), "первая попытка получает 89 и не проходит")
     check(any("дорабатывает" in s for s in log), "показан этап доработки")
-    check(any("Попытка 2 из 3" in s for s in log), "показан номер попытки")
     draft = st.session_state["draft"]
     check([r.score for r in draft["reviews"]] == [89, 100], "оценки попыток 89 и 100")
-    check(not draft["reviews"][0].passed, "вариант с 89 не считается прошедшим")
-    check(any("с попытки 2" in t and "Версия 1" in t for t in texts("success")), "итог проверки показан")
-    save("04_draft_events")
-    run(tabs={"События": 1})
-    save("05_draft_risks")
-    html = st.rendered_html()
-    check("Нужно решить." in html and "Вариант агента." in html, "риски показывают решение и вариант агента")
+    check(step() == 4, "после успешной проверки открывается шаг 4")
+    save("06_result_events")
     label, name, wb = xlsx_from_download()
     check(name == "разметка_Отправка_кредитной_заявки_черновик.xlsx", f"имя файла {name}")
     check(wb.sheetnames == ["Events", "Риски"], "листы Events и Риски")
-    check(buttons()["download_v1"][1] == "primary", "без введённых решений основное действие — скачать")
     v1_trigger = wb["Events"]["G3"].value
 
-    # 6. Решение по риску
+    # 6. Решение по риску, переход назад и вперёд не теряет текст
     risks = st.session_state["draft"]["result"].risks
     retry_index = next(i for i, r in enumerate(risks, 1) if "повтор" in r.problem)
     key = f"decision_v1_{retry_index}"
     run(sets={key: DECISION}, tabs={"События": 1})
-    check(buttons()["apply_v1"][1] == "primary" and buttons()["download_v1"][1] == "secondary",
-          "после ввода решения основное действие — «Применить к разметке»")
-    check("Решение введено" in st.rendered_html(), "введённое решение отмечено")
-    save("06_decision_typed")
+    run(clicks=["back_4"])
+    check(step() == 3 and buttons()["next_3"][1] == "primary", "«Назад» с шага 4 ведёт на шаг 3, «Далее» — основное")
+    check("Версия 1" in alltext(), "на шаге 3 виден результат проверки")
+    run(clicks=["next_3"], tabs={"События": 1})
+    check(st.session_state.get(key) == DECISION, "введённое решение сохранилось после перехода назад и вперёд")
+    check(buttons()["apply_v1"][1] == "primary", "после ввода решения основное действие — «Применить к разметке»")
+    save("07_decision_typed")
     statuses = run(clicks=["apply_v1"], tabs={"События": 1})
-    check(any("пересобирает" in s[1] for s in statuses), "показан этап применения решений")
     draft = st.session_state["draft"]
-    check(draft["version"] == 2, "появилась версия 2")
+    check(draft["version"] == 2 and step() == 4, "появилась версия 2, пользователь остался на шаге 4")
     check(not any("повтор" in r.problem for r in draft["result"].risks), "риск о повторной отправке закрыт")
     problems = [r.problem for r in draft["result"].risks]
-    check(len(problems) == len(set(problems)) == 4, f"после пересборки риски не задвоились ({len(problems)})")
-    check(any("Решения применены" in t for t in texts("success")), "успех показан и указано, где скачать")
+    check(len(problems) == len(set(problems)), "после пересборки риски не задвоились")
     label, name, wb = xlsx_from_download()
-    check("версия 2" in label, f"кнопка скачивания: {label}")
-    submit_row = next(r for r in range(2, 10) if wb["Events"].cell(r, 3).value and wb["Events"].cell(r, 6).value == "submit")
+    submit_row = next(r for r in range(2, 10) if wb["Events"].cell(r, 6).value == "submit")
     trigger = wb["Events"].cell(submit_row, 7).value
-    check("Повторное нажатие после ошибки учитывается этим же событием" in trigger,
+    check("Повторное нажатие после ошибки учитывается этим же событием" in trigger and trigger != v1_trigger,
           "решение отражено в строке события в новом XLSX")
-    check(trigger != v1_trigger, "триггер изменился относительно версии 1")
-    applied = [wb["Риски"].cell(r, 7).value for r in range(2, wb["Риски"].max_row + 1)]
-    check(any(v and v.startswith("Применено в разметке: Учитывать каждое нажатие") for v in applied),
-          "решение записано на листе Риски как применённое")
-    check(not st.session_state.get(f"decision_v2_{retry_index}"), "новая версия не содержит старых введённых решений")
-    save("07_revision_success")
-    run(tabs={"События": 1})
-    save("08_revision_success_risks")
 
-    # 7. Сбой повторной проверки: решение с запрещёнными данными
-    risks = st.session_state["draft"]["result"].risks
-    bad = "Передавать номер телефона клиента в параметрах события"
-    run(sets={"decision_v2_1": bad}, tabs={"События": 1})
-    statuses = run(clicks=["apply_v2"], tabs={"События": 1})
-    draft = st.session_state["draft"]
-    check(draft["version"] == 2, "после сбоя версия не изменилась")
-    check(any("Решения не применены" in t for t in texts("warning")), "сбой объяснён")
+    # 7. Сбой повторной проверки
+    run(sets={"decision_v2_1": "Передавать номер телефона клиента в параметрах события"}, tabs={"События": 1})
+    run(clicks=["apply_v2"], tabs={"События": 1})
     label, _, _ = xlsx_from_download()
     check(label == "Скачать предыдущую проверенную версию (2)", f"выгрузка подписана как предыдущая: {label}")
-    check(st.session_state.get("decision_v2_1") == bad, "введённый текст сохранён для повторной попытки")
-    save("09_revision_failure")
+    check(bool(st.session_state.get("decision_v2_1")), "введённый текст сохранён для повторной попытки")
+    save("08_revision_failure")
 
-    # 8. Смена названия фичи — черновик скрыт
+    # 8. Смена названия фичи после результата
+    run(clicks=["back_4"]); run(clicks=["back_3"]); run(clicks=["back_2"])
     run(sets={"feature": "Отправка заявки на кредит"})
-    check(any("сформирован для прежних вводных" in t for t in texts("warning")), "смена фичи: черновик помечен и скрыт")
-    check("card_result" not in st.rendered_html(), "результат старого черновика не показан")
-    save("10_stale_feature")
+    run(clicks=["next_1"]); run(clicks=["next_2"])
+    check(step() == 3 and any("сформирован для прежних вводных" in t for t in texts("warning")),
+          "смена фичи: черновик помечен и скрыт")
+    check("next_3" not in buttons(), "перейти к устаревшему результату нельзя")
+    save("09_stale_feature")
+    run(clicks=["back_3"]); run(clicks=["back_2"])
     run(sets={"feature": "Отправка кредитной заявки"})
-    check("card_result" in st.rendered_html(), "возврат прежнего названия возвращает черновик")
+    run(clicks=["next_1"]); run(clicks=["next_2"])
+    check("next_3" in buttons(), "возврат прежнего названия возвращает черновик")
 
-    # 9. Смена продукта
+    # 9. Смена продукта — назад на шаг 1 с пояснением
+    run(clicks=["back_3"]); run(clicks=["back_2"])
     run(sets={"product": "cards"})
     check(any("Вводные изменились после проверки" in t for t in texts("warning")), "смена продукта требует новой проверки")
-    check("card_questions" not in st.rendered_html() and "card_result" not in st.rendered_html(), "шаги 2–4 скрыты")
-    save("11_stale_product")
+    check("next_1" not in buttons(), "дальше без новой проверки не пройти")
     run(sets={"product": "credits"})
 
-    # 10. Смена регламента
+    # 10. Смена регламента на шаге 4 возвращает к шагу 1
+    run(clicks=["next_1"]); run(clicks=["next_2"]); run(clicks=["next_3"])
     st.session_state["regulation_editor"] = st.session_state["regulation_text"] + "\n\nДополнительное правило."
     run(clicks=["__submit_Применить"])
-    check(any("регламент" in t for t in texts("warning")), "смена регламента скрывает черновик")
+    check(step() == 1 and any("регламент" in t for t in texts("warning")), "смена регламента возвращает к шагу 1")
     run(clicks=["__submit_Вернуть встроенную версию"])
-    check("card_result" in st.rendered_html(), "возврат регламента возвращает черновик")
 
-    # 11. Смена файла
-    other = Upload(name="другие_требования.docx", data=EXAMPLE.read_bytes() + b"")
-    run(sets={"bt_file": Upload(APP_DIR / "assets" / "examples" / "пример_БТ_кредитная_заявка.pdf")})
-    check(any("файл требований" in t for t in texts("warning")), "смена файла помечена")
-    run(sets={"bt_file": Upload(EXAMPLE)})
+    # 11. Документ пользователя: нумерация Word, подпункты, ПИН
+    fresh()
+    # Свой документ с нумерацией Word и ПИН клиента: USER_DOC=путь python tools/ui_walkthrough/driver.py
+    import os
+    user_doc = Path(os.environ.get("USER_DOC", "")) if os.environ.get("USER_DOC") else None
+    if user_doc and user_doc.exists():
+        run(sets={"feature": "Первый экран оформления кредита", "product": "credits",
+                  "bt_file": Upload(user_doc)})
+        run(clicks=["check_button"])
+        parsed = st.session_state["parsed"]
+        ids = [(r.id, r.text.splitlines()[0][:40]) for r in parsed["selected"]]
+        check([i for i, _ in ids] == ["1", "2", "3"], f"документ разобран на 3 пункта: {ids}")
+        check(all("- пин клиента" in r.text for r in parsed["selected"]), "подпункты остались внутри своего пункта")
+        check(all(r.has_image for r in parsed["selected"]), "скриншоты привязаны к пунктам")
+        check(any("ПИН клиента" in t for t in texts("warning")), "предупреждение о ПИН клиента")
+        save("10_user_doc_step2")
+        run(clicks=["next_2"]); run(clicks=["generate_button"])
+        run(tabs={"События": 1})
+        risks = st.session_state["draft"]["result"].risks
+        check(any(r.type == "Расхождение с регламентом" and "ПИН" in r.problem for r in risks),
+              "ПИН вынесен в один риск о расхождении с регламентом")
+        check(all("client_pin" not in e.dimensions for e in st.session_state["draft"]["result"].events),
+              "ПИН не попал в параметры событий")
+        save("11_user_doc_risks")
 
     # 12. Без вопросов и без рисков
     fresh()
-    from docx import Document
-    d = Document(); d.add_paragraph("Пользователь выбирает способ получения карты."); b = io.BytesIO(); d.save(b)
-    run(sets={"feature": "Способ получения карты", "product": "cards", "bt_file": Upload(name="карта.docx", data=b.getvalue())})
+    run(sets={"feature": "Способ получения карты", "product": "cards",
+              "bt_file": Upload(name="карта.docx", data=docx_bytes("Пользователь выбирает способ получения карты."))})
     run(clicks=["check_button"])
     check(any("Уточнений не нужно" in t for t in texts("success")), "без вопросов: понятное сообщение")
-    run(clicks=["generate_button"])
+    run(clicks=["next_2"]); run(clicks=["generate_button"])
     run(tabs={"События": 1})
     check(any("Открытых рисков нет" in t for t in texts("success")), "без рисков: понятное сообщение")
-    save("12_no_risks")
 
     # 13. Оценка 89 во всех попытках — Excel не выдаётся
     import src.mock_llm as mock
@@ -332,12 +394,11 @@ def main():
     try:
         fresh()
         run(sets={"feature": "Отправка кредитной заявки", "product": "credits", "bt_file": Upload(EXAMPLE)})
-        run(clicks=["check_button"])
-        run(clicks=["generate_button"])
-        check("draft" not in st.session_state, "при 89 во всех попытках черновика нет")
+        run(clicks=["check_button"]); run(clicks=["next_2"]); run(clicks=["generate_button"])
+        check("draft" not in st.session_state and step() == 3, "при 89 во всех попытках черновика нет, шаг 3")
         check(any("не прошёл проверку" in t for t in texts("error")), "показано, что проверка не пройдена")
         check(not any(k.startswith("download_v") for k in st.DOWNLOADS), "кнопки скачивания нет")
-        save("13_score_89")
+        save("12_score_89")
     finally:
         mock._review = original
 

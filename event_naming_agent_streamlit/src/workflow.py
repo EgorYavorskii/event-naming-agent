@@ -200,3 +200,21 @@ def summary_counts(result: AgentResponse) -> dict[str, int]:
 
 def excel_filename(feature: str, normalize) -> str:
     return f"разметка_{normalize(feature)}_черновик.xlsx"
+
+
+def plural(number: int, one: str, few: str, many: str) -> str:
+    """plural(3, "пункт", "пункта", "пунктов") → «3 пункта»."""
+    n = abs(number) % 100
+    if 11 <= n <= 14:
+        word = many
+    elif n % 10 == 1:
+        word = one
+    elif 2 <= n % 10 <= 4:
+        word = few
+    else:
+        word = many
+    return f"{number} {word}"
+
+
+def seconds(value: float) -> str:
+    return "меньше 0,1 с" if value < 0.1 else f"{value:.1f} с".replace(".", ",")

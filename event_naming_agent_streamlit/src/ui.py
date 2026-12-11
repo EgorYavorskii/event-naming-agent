@@ -93,6 +93,7 @@ p, li {{ line-height: 1.5; }}
   margin: .25rem 0 .5rem; padding: .4rem .75rem; border-left: 3px solid #9AA3AD;
   background: #F7F8F9; color: var(--ena-text); font-size: .9rem; border-radius: 0 8px 8px 0;
 }}
+.ena-quote__section {{ display: block; color: var(--ena-muted); font-size: .8rem; }}
 .ena-meta {{ color: var(--ena-muted); font-size: .85rem; margin: 0 0 .25rem; }}
 .ena-saved {{ color: {SUCCESS}; font-size: .9rem; font-weight: 600; margin: .1rem 0 .5rem; }}
 .ena-pending {{ color: var(--ena-muted); font-size: .9rem; margin: .1rem 0 .5rem; }}
@@ -169,8 +170,10 @@ def example_html(text: str, label: str = "Пример") -> str:
     return f'<div class="ena-example"><span class="ena-example__label">{escape(label)}</span>{escape(text)}</div>'
 
 
-def quote_html(requirement_id: str, text: str) -> str:
-    return f'<div class="ena-quote"><strong>п. {escape(requirement_id)}</strong> — {escape(text)}</div>'
+def quote_html(requirement_id: str, text: str, section: str = "") -> str:
+    body = escape(text).replace("\n", "<br>")
+    section_html = f'<span class="ena-quote__section">{escape(section)}</span>' if section else ""
+    return f'<div class="ena-quote">{section_html}<strong>п. {escape(requirement_id)}</strong> — {body}</div>'
 
 
 def meta_html(text: str) -> str:

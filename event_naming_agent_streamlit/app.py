@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import time
+from types import SimpleNamespace
 from pathlib import Path
 
 import pandas as pd
@@ -17,8 +19,9 @@ from src.parsers import (
     numbered_requirements_text,
     parse_catalog,
     parse_text_document,
-    split_requirements,
+    regulation_excerpt,
 )
+from src.relevance import assess_document
 from src.prompts import SYSTEM_PROMPT, build_generation_prompt, build_questions_prompt, build_risk_revision_prompt
 from src.review import CRITERIA, MAX_ATTEMPTS, PASS_SCORE, Review, Stage, generate_reviewed_result
 from src.schemas import QUESTIONS_JSON_SCHEMA, QuestionsResponse
@@ -35,6 +38,8 @@ from src.workflow import (
     merge_decisions,
     missing_inputs,
     model_decisions,
+    plural,
+    seconds,
     product_label,
     reopened_decision,
     row_status,
@@ -48,7 +53,6 @@ ASSETS_DIR = Path(__file__).parent / "assets"
 DEFAULT_REGULATION_TEXT = (ASSETS_DIR / "regulation.md").read_text(encoding="utf-8")
 TEMPLATE_BYTES = (ASSETS_DIR / "tracking_plan_template.xlsx").read_bytes()
 EMBEDDED_CATALOG = parse_catalog(ASSETS_DIR / "existing_events_catalog.xlsx")
-CATALOG_TEXT = catalog_as_text(EMBEDDED_CATALOG)
 PRODUCT_CODES = sorted(EMBEDDED_CATALOG.dataframe["Product"].dropna().astype(str).str.strip().unique())
 EXAMPLE_DOCX = ASSETS_DIR / "examples" / "пример_БТ_кредитная_заявка.docx"
 EXAMPLE_BT_TEXT = (
@@ -57,6 +61,7 @@ EXAMPLE_BT_TEXT = (
     "При ошибке система показывает сообщение и оставляет пользователя на форме. Бизнес-требования не уточняют, "
     "нужен ли отдельный учёт повторной отправки после ошибки."
 )
+QUESTIONS_MAX_TOKENS = 1500
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
@@ -109,6 +114,34 @@ def restore_regulation() -> None:
     ss.regulation_editor = DEFAULT_REGULATION_TEXT
     ss.regulation_text = DEFAULT_REGULATION_TEXT
     ss.regulation_notice = ("success", "Восстановлена встроенная версия регламента.")
+
+
+def go(step_number: int) -> None:
+    ss.step = step_number
+
+
+def store_input(widget_key: str) -> None:
+    """Копирует значение виджета в постоянное хранилище, которое переживает переходы между шагами."""
+    target = {"feature": "v_feature", "product": "v_product", "screenshot_note": "v_note"}[widget_key]
+    ss[target] = ss.get(widget_key)
+
+
+def store_upload() -> None:
+    file = ss.get("bt_file")
+    ss.v_upload = {"name": file.name, "data": file.getvalue()} if file is not None else None
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def cached_parse(name: str, data: bytes):
+    """Разбор файла кэшируется по содержимому: повторная проверка того же файла мгновенна."""
+    return parse_text_document(SimpleNamespace(name=name, getvalue=lambda: data))
+
+
+@st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
+def cached_llm(model: str, system_prompt: str, user_prompt: str, max_tokens: int) -> dict:
+    """Одинаковый запрос к модели не отправляется дважды. Ошибки не кэшируются."""
+    return LLM(api_key=API_KEY, model=model, system_prompt=system_prompt, user_prompt=user_prompt,
+               schema=QUESTIONS_JSON_SCHEMA, max_tokens=max_tokens)
 
 
 def save_answer(question_id: str) -> None:
@@ -220,14 +253,21 @@ work_tab, regulation_tab, catalog_tab, help_tab = st.tabs(
 )
 
 # ---------- состояние ----------
+# Streamlit удаляет значение виджета, когда его нет на экране. Поэтому вводные хранятся
+# отдельно от виджетов (ключи v_*), и при возврате на шаг виджеты заполняются из них.
 
-feature_value = ss.get("feature", "") or ""
-product_value = ss.get("product")
-file_value = ss.get("bt_file")
-file_bytes = file_value.getvalue() if file_value is not None else None
-note_value = ss.get("screenshot_note", "") or ""
+ss.setdefault("v_feature", "")
+ss.setdefault("v_product", None)
+ss.setdefault("v_upload", None)
+ss.setdefault("v_note", "")
+ss.setdefault("step", 1)
+
+feature_value = ss.v_feature or ""
+product_value = ss.v_product
+upload = ss.v_upload
+note_value = ss.v_note or ""
 fingerprint = make_fingerprint(
-    feature_value, product_value, file_value.name if file_value is not None else "", file_bytes,
+    feature_value, product_value, upload["name"] if upload else "", upload["data"] if upload else None,
     ss.regulation_text, note_value,
 )
 
@@ -242,14 +282,22 @@ draft = ss.get("draft")
 draft_changes = changed_inputs(draft["fp"], fingerprint) if draft else []
 draft_fresh = draft is not None and check_ok and not draft_changes
 
+max_step = 4 if draft_fresh else (3 if check_ok else 1)
+step = min(ss.step, max_step)
+if step != ss.step:
+    ss.step = step
+
 answered = sum(1 for q in question_list if (ss.get(f"answer_{q.id}") or ss.answer_drafts.get(q.id, "")).strip())
-step2_done = check_ok and (draft_fresh or not question_list or answered == len(question_list))
-states = ["done" if check_ok else "current"]
-states.append("done" if step2_done else ("current" if check_ok else "todo"))
-states.append("done" if draft_fresh else ("current" if check_ok and step2_done else "todo"))
-states.append("current" if draft_fresh else "todo")
-if check_ok and not step2_done and not draft_fresh:
-    states[2] = "todo"
+done = {1: check_ok, 2: check_ok and step > 2, 3: draft_fresh, 4: False}
+states = ["current" if number == step else ("done" if done[number] else "todo") for number in range(1, 5)]
+requirements_map = {item.id: item.text for item in parsed["requirements"]} if parsed_fresh else {}
+
+
+def inputs_summary() -> None:
+    html(ui.meta_html(
+        f"Фича: {feature_value} · Продукт: {product_label(product_value)} · Файл: {upload['name'] if upload else '—'}"
+    ))
+
 
 # ---------- вкладка «Разметка» ----------
 
@@ -262,142 +310,185 @@ with work_tab:
     ]))
 
     # Шаг 1
-    with st.container(border=True, key="card_inputs"):
-        html(ui.step_header_html(
-            1, "Вводные",
-            "Укажите фичу и продукт и загрузите бизнес-требования (БТ) — документ с описанием "
-            "действий пользователя и ответов системы. Все три поля обязательны.",
-            done=check_ok,
-        ))
-        if check_ok:
-            summary = f"{feature_value} · {product_label(product_value)} · {file_value.name}"
-            inputs_box = st.expander(f"Вводные: {summary}. Изменить", expanded=False)
-        else:
-            inputs_box = st.container()
-        inputs_box.__enter__()
-        left, right = st.columns(2)
-        with left:
-            st.text_input("Название фичи", key="feature", max_chars=120)
-            st.caption("Как фича называется в БТ. Название попадёт в имя Excel-файла.")
-            html(ui.example_html("Отправка кредитной заявки"))
-        with right:
-            st.selectbox(
-                "Продукт", PRODUCT_CODES, index=None, key="product", format_func=product_label,
-                placeholder="Выберите продукт из каталога",
-            )
-            st.caption("Список взят из каталога событий. Код продукта сам попадёт в имена событий, вводить его не нужно.")
-            if product_value:
-                html(ui.meta_html(f"Код в именах событий: {product_value}"))
-
-        st.file_uploader("Бизнес-требования (БТ): PDF или DOCX", type=["pdf", "docx"], key="bt_file")
-        st.caption(
-            "Нужен документ с текстовым слоем, сканы не подойдут. Пронумерованные пункты удобнее: "
-            "агент ссылается на них в вопросах и рисках."
-        )
-        with st.expander("Нет своего документа? Учебный пример БТ"):
-            html(ui.example_html(EXAMPLE_BT_TEXT))
-            if EXAMPLE_DOCX.exists():
-                st.download_button(
-                    "Скачать пример в DOCX", EXAMPLE_DOCX.read_bytes(), file_name=EXAMPLE_DOCX.name,
-                    mime=DOCX_MIME, icon=":material/description:",
+    if step == 1:
+        with st.container(border=True, key="card_inputs"):
+            html(ui.step_header_html(
+                1, "Вводные",
+                "Укажите фичу и продукт и загрузите бизнес-требования (БТ) — документ с описанием "
+                "действий пользователя и ответов системы. Все три поля обязательны.",
+                done=check_ok,
+            ))
+            if "feature" not in ss:
+                ss.feature = feature_value
+            if "product" not in ss:
+                ss.product = product_value
+            left, right = st.columns(2)
+            with left:
+                st.text_input("Название фичи", key="feature", max_chars=120, on_change=store_input, args=("feature",))
+                st.caption("Как фича называется в БТ. Название попадёт в имя Excel-файла.")
+                html(ui.example_html("Отправка кредитной заявки"))
+            with right:
+                st.selectbox(
+                    "Продукт", PRODUCT_CODES, index=None, key="product", format_func=product_label,
+                    placeholder="Выберите продукт из каталога", on_change=store_input, args=("product",),
                 )
-            st.caption("Пример нужен только для знакомства. В поля и результат он не подставляется.")
-        inputs_box.__exit__(None, None, None)
+                st.caption("Список взят из каталога событий. Код продукта сам попадёт в имена событий, вводить его не нужно.")
+                if product_value:
+                    html(ui.meta_html(f"Код в именах событий: {product_value}"))
 
-        if parsed and check_changes:
-            message = "Вводные изменились после проверки: " + ", ".join(check_changes) + "."
-            if draft:
-                message += f" Черновик версии {draft['version']} относится к прежним вводным и скрыт."
-            st.warning(message + " Нажмите «Проверить требования» снова.", icon=":material/sync_problem:")
+            st.file_uploader(
+                "Бизнес-требования (БТ): PDF или DOCX", type=["pdf", "docx"], key="bt_file", on_change=store_upload,
+            )
+            if upload and ss.get("bt_file") is None:
+                html(ui.saved_html(
+                    f"Загружен файл «{upload['name']}» ({max(1, len(upload['data']) // 1024)} КБ). "
+                    "Чтобы заменить его, выберите другой файл."
+                ))
+            st.caption(
+                "Только требования к интерфейсу банковского продукта, текстовый PDF или DOCX. Пронумерованные "
+                "пункты удобнее: агент ссылается на них в вопросах и рисках."
+            )
+            with st.expander("Нет своего документа? Учебный пример БТ"):
+                html(ui.example_html(EXAMPLE_BT_TEXT))
+                if EXAMPLE_DOCX.exists():
+                    st.download_button(
+                        "Скачать пример в DOCX", EXAMPLE_DOCX.read_bytes(), file_name=EXAMPLE_DOCX.name,
+                        mime=DOCX_MIME, icon=":material/description:",
+                    )
+                st.caption("Пример нужен только для знакомства. В поля и результат он не подставляется.")
 
-        missing = missing_inputs(feature_value, product_value, file_value is not None)
-        if missing:
-            html(ui.pending_html("Чтобы продолжить, заполните: " + ", ".join(missing) + "."))
-        check_clicked = st.button(
-            "Проверить заново" if parsed_fresh else "Проверить требования",
-            type="secondary" if check_ok else "primary", width="stretch",
-            icon=":material/fact_check:", key="check_button",
-        )
+            if parsed and check_changes:
+                message = "Вводные изменились после проверки: " + ", ".join(check_changes) + "."
+                if draft:
+                    message += f" Черновик версии {draft['version']} относится к прежним вводным и скрыт."
+                st.warning(message + " Нажмите «Проверить требования» снова.", icon=":material/sync_problem:")
 
-        if check_clicked and missing:
-            st.error("Не хватает данных: " + ", ".join(missing) + ".", icon=":material/error:")
-        elif check_clicked:
-            clear_working_state()
-            try:
-                document = parse_text_document(file_value)
-            except ValueError as exc:
-                ss.parse_error = {"fp": fingerprint, "message": str(exc)}
-            except Exception:
-                ss.parse_error = {
-                    "fp": fingerprint,
-                    "message": "Файл не удалось прочитать. Сохраните его заново как DOCX или PDF и загрузите ещё раз.",
-                }
+            parse_error = ss.get("parse_error")
+            if parse_error and parse_error["fp"] == fingerprint:
+                st.error("Файл не прочитан. " + parse_error["message"], icon=":material/error:")
+            if parsed_fresh:
+                for error in parsed["report"].blocking_errors:
+                    st.error("Проверка не пройдена. " + error, icon=":material/error:")
+                if check_ok:
+                    st.success(
+                        f"Требования проверены: {plural(len(parsed['selected']), 'пункт', 'пункта', 'пунктов')} для разметки.",
+                        icon=":material/check_circle:",
+                    )
+
+            missing = missing_inputs(feature_value, product_value, upload is not None)
+            if missing:
+                html(ui.pending_html("Чтобы продолжить, заполните: " + ", ".join(missing) + "."))
+            if check_ok:
+                check_column, next_column = st.columns(2)
             else:
-                requirements = split_requirements(document.text)
-                report = validate_inputs(document.text, ss.regulation_text, EMBEDDED_CATALOG.dataframe)
-                if document.text.strip() and not requirements:
-                    report.blocking_errors.append("В тексте не найдено ни одного пункта требований.")
-                ss.parsed = {"fp": fingerprint, "bt": document, "requirements": requirements, "report": report}
-                if report.ok:
-                    with st.status("Агент читает требования и ищет, что нужно уточнить…", expanded=False) as status:
-                        try:
-                            raw = LLM(
-                                api_key=API_KEY, model=MODEL, system_prompt=SYSTEM_PROMPT,
-                                user_prompt=build_questions_prompt(
-                                    feature_value, product_value, numbered_requirements_text(requirements),
-                                    ss.regulation_text, CATALOG_TEXT,
-                                ),
-                                schema=QUESTIONS_JSON_SCHEMA,
-                            )
-                            found = QuestionsResponse.model_validate(raw)
-                            found.questions = filter_questions(found.questions)
-                            ss.questions = found
-                            status.update(label="Требования прочитаны", state="complete")
-                        except ValidationError:
-                            ss.questions_error = "модель вернула вопросы в неверном формате."
-                            status.update(label="Вопросы получить не удалось", state="error")
-                        except OpenRouterError as exc:
-                            ss.questions_error = str(exc)
-                            status.update(label="Вопросы получить не удалось", state="error")
-            st.rerun()
+                check_column = next_column = st.container()
+            with check_column:
+                check_clicked = st.button(
+                    "Проверить заново" if parsed_fresh else "Проверить требования",
+                    type="secondary" if check_ok else "primary", width="stretch",
+                    icon=":material/fact_check:", key="check_button",
+                )
+            if check_ok:
+                with next_column:
+                    st.button("Далее: уточнения →", type="primary", width="stretch", key="next_1",
+                              on_click=go, args=(2,))
 
-        parse_error = ss.get("parse_error")
-        if parse_error and parse_error["fp"] == fingerprint:
-            st.error("Файл не прочитан. " + parse_error["message"], icon=":material/error:")
-        if parsed_fresh:
-            report = parsed["report"]
-            for error in report.blocking_errors:
-                st.error("Проверка не пройдена. " + error, icon=":material/error:")
-            if report.ok:
-                count = len(parsed["requirements"])
-                st.success(f"Документ прочитан: {count} пунктов требований.", icon=":material/check_circle:")
-                with st.expander("Как агент разделил требования на пункты"):
-                    for item in parsed["requirements"]:
-                        html(ui.quote_html(item.id, item.text))
-            for warning in parsed["bt"].warnings + report.warnings:
-                st.warning(warning, icon=":material/warning:")
-            if parsed["bt"].images:
-                st.text_area("Что важно на скриншотах (необязательно)", key="screenshot_note", height=90)
-                st.caption("Агент не видит изображения. Опишите словами то, чего нет в тексте БТ.")
-                html(ui.example_html("Кнопка «Отправить» становится активной после заполнения всех полей."))
+            if check_clicked and missing:
+                st.error("Не хватает данных: " + ", ".join(missing) + ".", icon=":material/error:")
+            elif check_clicked:
+                clear_working_state()
+                timings = {}
+                started = time.perf_counter()
+                try:
+                    document = cached_parse(upload["name"], upload["data"])
+                except ValueError as exc:
+                    ss.parse_error = {"fp": fingerprint, "message": str(exc)}
+                except Exception:
+                    ss.parse_error = {
+                        "fp": fingerprint,
+                        "message": "Файл не удалось прочитать. Сохраните его заново как DOCX или PDF и загрузите ещё раз.",
+                    }
+                else:
+                    timings["read"] = time.perf_counter() - started
+                    requirements = document.requirements
+                    report = validate_inputs(document.text, ss.regulation_text, EMBEDDED_CATALOG.dataframe)
+                    relevance = assess_document(document.text, requirements, product_value)
+                    if document.text.strip() and not requirements:
+                        report.blocking_errors.append("В тексте не найдено ни одного пункта требований.")
+                    report.blocking_errors.extend(relevance.blocking)
+                    report.warnings.extend(relevance.warnings)
+                    ss.parsed = {
+                        "fp": fingerprint, "bt": document, "requirements": requirements, "report": report,
+                        "selected": relevance.selected, "skipped": relevance.skipped, "timings": timings,
+                    }
+                    if report.ok:
+                        with st.status("Агент ищет, что нужно уточнить…", expanded=False) as status:
+                            started = time.perf_counter()
+                            try:
+                                raw = cached_llm(
+                                    MODEL, SYSTEM_PROMPT,
+                                    build_questions_prompt(
+                                        feature_value, product_value, numbered_requirements_text(relevance.selected),
+                                        regulation_excerpt(ss.regulation_text),
+                                        catalog_as_text(EMBEDDED_CATALOG, product=product_value),
+                                    ),
+                                    QUESTIONS_MAX_TOKENS,
+                                )
+                                found = QuestionsResponse.model_validate(raw)
+                                found.questions = filter_questions(found.questions)
+                                ss.questions = found
+                                status.update(label="Требования прочитаны", state="complete")
+                            except ValidationError:
+                                ss.questions_error = "модель вернула вопросы в неверном формате."
+                                status.update(label="Вопросы получить не удалось", state="error")
+                            except OpenRouterError as exc:
+                                ss.questions_error = str(exc)
+                                status.update(label="Вопросы получить не удалось", state="error")
+                            timings["questions"] = time.perf_counter() - started
+                        ss.step = 2
+                st.rerun()
 
-    requirements_map = {item.id: item.text for item in parsed["requirements"]} if parsed_fresh else {}
 
     # Шаг 2
-    if check_ok:
+    if step == 2:
         with st.container(border=True, key="card_questions"):
             html(ui.step_header_html(
                 2, "Уточнения", "Агент спрашивает только о том, что меняет состав или смысл событий.",
-                tag="необязательно", done=step2_done,
+                tag="необязательно",
             ))
+            inputs_summary()
+            selected, skipped = parsed["selected"], parsed["skipped"]
+            timings = parsed.get("timings", {})
+            timing_text = f" Файл прочитан за {seconds(timings['read'])}" if "read" in timings else ""
+            if "questions" in timings:
+                timing_text += f", вопросы подготовлены за {seconds(timings['questions'])}."
+            st.success(
+                f"Документ прочитан: {plural(len(selected), 'пункт', 'пункта', 'пунктов')} для разметки." + timing_text,
+                icon=":material/check_circle:",
+            )
+            with st.expander(f"Пункты, которые получит агент ({len(selected)})"):
+                html("".join(ui.quote_html(item.id, item.text, item.section) for item in selected))
+            if skipped:
+                with st.expander(f"Пропущенные пункты ({len(skipped)}) — без действий пользователя"):
+                    html("".join(ui.quote_html(item.id, item.text, item.section) for item in skipped))
+            for warning in parsed["bt"].warnings + parsed["report"].warnings:
+                st.warning(warning, icon=":material/warning:")
+            if parsed["bt"].images:
+                if "screenshot_note" not in ss:
+                    ss.screenshot_note = note_value
+                st.text_area("Что важно на скриншотах (необязательно)", key="screenshot_note", height=90,
+                             on_change=store_input, args=("screenshot_note",))
+                st.caption("Агент не видит изображения. Опишите словами то, чего нет в тексте БТ.")
+                html(ui.example_html("Кнопка «Отправить» становится активной после заполнения всех полей."))
+
             if ss.get("questions_error"):
                 st.warning(
                     "Вопросы получить не удалось: " + ss.questions_error
-                    + " Можно сразу перейти к шагу 3 — неясные места агент вынесет в риски.",
+                    + " Можно перейти к черновику — неясные места агент вынесет в риски.",
                     icon=":material/warning:",
                 )
             elif questions is None:
-                st.info("Вопросы ещё не запрошены. Нажмите «Проверить требования».")
+                st.info("Вопросы не запрошены. Вернитесь на шаг 1 и нажмите «Проверить требования».")
             elif questions.status == "blocked":
                 st.warning(
                     (questions.blocked_reason or "Агент не нашёл в требованиях действий пользователя.")
@@ -405,16 +496,11 @@ with work_tab:
                     icon=":material/warning:",
                 )
             elif not question_list:
-                st.success("Уточнений не нужно. Переходите к шагу 3.", icon=":material/check_circle:")
+                st.success("Уточнений не нужно. Переходите к черновику.", icon=":material/check_circle:")
             else:
-                questions_box = (
-                    st.expander(f"Вопросы и ответы: отвечено {answered} из {len(question_list)}. Изменить", expanded=False)
-                    if draft_fresh else st.container()
-                )
-                questions_box.__enter__()
                 st.markdown(
-                    "Отвечать не обязательно. Вопрос без ответа агент вынесет в риски, и решение можно будет "
-                    "принять после черновика."
+                    f"**Вопросов: {len(question_list)}, отвечено: {answered}.** Отвечать не обязательно: вопрос "
+                    "без ответа агент вынесет в риски, и решение можно будет принять после черновика."
                 )
                 for index, question in enumerate(question_list, 1):
                     with st.container(border=True, key=f"question_{question.id}"):
@@ -442,10 +528,16 @@ with work_tab:
                             html(ui.saved_html("Ответ сохранён. Агент учтёт его в черновике."))
                         else:
                             html(ui.pending_html("Без ответа " + lower_first(question.if_skipped or "вопрос попадёт в риски.")))
-                questions_box.__exit__(None, None, None)
+
+            back_column, next_column = st.columns(2)
+            with back_column:
+                st.button("← Назад: вводные", key="back_2", width="stretch", on_click=go, args=(1,),
+                          help="Вернуться к вводным. Ответы сохранятся.")
+            with next_column:
+                st.button("Далее: черновик →", type="primary", width="stretch", key="next_2", on_click=go, args=(3,))
 
     # Шаг 3
-    if check_ok:
+    if step == 3:
         with st.container(border=True, key="card_draft"):
             html(ui.step_header_html(
                 3, "Черновик и проверка",
@@ -453,6 +545,7 @@ with work_tab:
                 f"критического замечания. Если оценка ниже, агент доработает разметку — всего до {MAX_ATTEMPTS} попыток.",
                 done=draft_fresh,
             ))
+            inputs_summary()
             if draft and draft_changes:
                 st.warning(
                     f"Черновик версии {draft['version']} сформирован для прежних вводных. Изменилось: "
@@ -477,12 +570,13 @@ with work_tab:
                 st.caption("Новый черновик заменит текущий. Введённые решения по рискам будут сброшены.")
 
             if generate_clicked:
-                note = ss.get("screenshot_note", "").strip()
-                bt_text = numbered_requirements_text(parsed["requirements"])
+                note = note_value.strip()
+                bt_text = numbered_requirements_text(parsed["selected"])
                 if note:
                     bt_text += "\n\nОПИСАНИЕ СКРИНШОТОВ ОТ АНАЛИТИКА:\n" + note
                 prompt = build_generation_prompt(
-                    feature_value, product_value, bt_text, ss.regulation_text, CATALOG_TEXT,
+                    feature_value, product_value, bt_text, ss.regulation_text,
+                    catalog_as_text(EMBEDDED_CATALOG, product=product_value),
                     answers_payload(question_list, current_answers),
                 )
                 for key in ("draft_failure", "draft_error", "revision_failure", "revision_notice"):
@@ -523,6 +617,7 @@ with work_tab:
                                 "prompt": prompt, "applied": [], "answers": current_answers,
                             }
                             status.update(label="Черновик готов", state="complete")
+                            ss.step = 4
                 st.rerun()
 
             draft_error = ss.get("draft_error")
@@ -555,8 +650,17 @@ with work_tab:
                 with st.expander("Ход проверки и баллы"):
                     render_attempts(reviews)
 
+            back_column, next_column = st.columns(2)
+            with back_column:
+                st.button("← Назад: уточнения", key="back_3", width="stretch", on_click=go, args=(2,),
+                          help="Вернуться к уточнениям. Черновик сохранится, пока вводные не изменились.")
+            if draft_fresh:
+                with next_column:
+                    st.button("Далее: решения и Excel →", type="primary", width="stretch", key="next_3",
+                              on_click=go, args=(4,))
+
     # Шаг 4
-    if draft_fresh:
+    if step == 4:
         result = draft["result"]
         version = draft["version"]
         counts = summary_counts(result)
@@ -576,6 +680,7 @@ with work_tab:
                 "Проверьте события, примите решения по рискам и скачайте файл. Excel остаётся черновиком "
                 "до согласования аналитиком.",
             ))
+            inputs_summary()
             html(ui.meta_html(
                 f"Версия {version} · {draft['origin']} · проверка {draft['reviews'][-1].score} из 100 · "
                 f"событий {counts['events']}, готово {counts['ready']}, проверить {counts['to_check']} · "
@@ -770,6 +875,8 @@ with work_tab:
                 "Листы Events и Риски. «OK» в столбце «Проверка» значит, что автоматические проверки пройдены, "
                 "а не что разметка согласована."
             )
+            st.button("← Назад: черновик и проверка", key="back_4", on_click=go, args=(3,),
+                      help="Вернуться к шагу 3. Введённые решения по рискам сохранятся.")
 
 # ---------- вкладка «Регламент» ----------
 
