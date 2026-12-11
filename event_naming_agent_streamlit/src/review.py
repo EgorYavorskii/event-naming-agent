@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from . import openrouter_client
-from .openrouter_client import OpenRouterError
+from .openrouter_client import OpenRouterError, OpenRouterTimeout
 from .prompts import SYSTEM_PROMPT
 from .schemas import AgentResponse, RESULT_JSON_SCHEMA
 from .validators import validate_agent_result
@@ -16,6 +18,8 @@ from .validators import validate_agent_result
 
 PASS_SCORE = 90
 MAX_ATTEMPTS = 3
+SMALL_PLAN_BUDGET = 60
+LARGE_PLAN_BUDGET = 150
 
 CRITERIA = (
     ("coverage", "Покрытие требований", 35),
@@ -39,10 +43,11 @@ REVIEW_PROMPT = """Ты — независимый тестировщик тре
 При пересборке проверь, что каждое решение аналитика применено к полям и составу событий.
 Критический дефект — решение проигнорировано или только записано в риски. Если применению мешает
 неполнота ответа или правило регламента, проверь, что причина отмечена как открытый риск.
-В blockers перечисли критические дефекты: пропущенный ключевой сценарий, запрещённые данные,
-неотмеченные дубли, ошибки, из-за которых событие нельзя реализовать по БТ.
-В feedback дай конкретные исправления. Каждое замечание — одно предложение по-русски в формате
-«п. N, событие имя: что исправить». При сумме ниже 90 дай хотя бы одно замечание.
+В blockers перечисли только критические дефекты: пропущенный ключевой сценарий, запрещённые данные,
+неотмеченные дубли, ошибки, из-за которых событие нельзя реализовать по БТ. Если дефектов нет, верни [].
+Для каждого критического дефекта снизь оценку соответствующего критерия. В feedback дай короткие
+исправления остальных замечаний. Укажи пункт БТ или событие и конкретную правку. При сумме ниже 90
+дай хотя бы одно замечание.
 Верни только JSON по схеме, без общего балла."""
 
 
@@ -55,6 +60,17 @@ class Review(BaseModel):
     blockers: list[str]
     feedback: list[str]
 
+    @field_validator("blockers", "feedback", mode="after")
+    @classmethod
+    def remove_empty_remarks(cls, items: list[str]) -> list[str]:
+        empty = {"", "-", "—", "нет", "нет замечаний", "нет критических замечаний",
+                 "критических замечаний нет", "критических ошибок нет", "отсутствуют",
+                 "none", "n/a", "no issues", "no blockers"}
+        return list(dict.fromkeys(
+            item.strip() for item in items
+            if item.strip().casefold().rstrip(".!") not in empty
+        ))
+
     @property
     def score(self) -> int:
         return self.coverage + self.naming + self.triggers + self.duplicates + self.risks
@@ -65,6 +81,15 @@ class Review(BaseModel):
 
     def remarks(self) -> list[str]:
         return list(dict.fromkeys(self.blockers + self.feedback))
+
+    @property
+    def failure_reason(self) -> str:
+        reasons = []
+        if self.score < PASS_SCORE:
+            reasons.append(f"балл ниже проходного ({self.score} из 100, нужно {PASS_SCORE})")
+        if self.blockers:
+            reasons.append("критическое замечание: " + self.blockers[0])
+        return ". ".join(reasons).rstrip(".")
 
 
 StageKind = Literal["generate", "apply", "review", "revise", "passed", "failed"]
@@ -78,6 +103,7 @@ class Stage:
     attempt: int
     total: int = MAX_ATTEMPTS
     score: int | None = None
+    reason: str = ""
 
     @property
     def text(self) -> str:
@@ -92,7 +118,7 @@ class Stage:
             return f"{prefix}. Тестировщик проверяет разметку"
         if self.kind == "passed":
             return f"{prefix}. Проверка пройдена: {self.score} из 100"
-        return f"{prefix}. Не прошло проверку: {self.score} из 100, нужно от {PASS_SCORE} без критических замечаний"
+        return f"{prefix}. Оценка {self.score} из 100. Причина отказа: {self.reason}"
 
     def __str__(self) -> str:  # для совместимости с обработчиками, ожидающими строку
         return self.text
@@ -119,14 +145,36 @@ def generate_reviewed_result(
     Результат возвращается только при оценке от PASS_SCORE и без критических замечаний.
     """
     call = llm or openrouter_client.call_openrouter
+    count = len(set(re.findall(r"^\[п\. ([^\]]+)\]", prompt, re.MULTILINE)))
+    small_plan = count <= 5 and len(prompt) <= 14000
+    budget = SMALL_PLAN_BUDGET if small_plan else LARGE_PLAN_BUDGET
+    deadline = time.monotonic() + budget
+
+    def remaining_time() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise OpenRouterTimeout(
+                f"За {budget} секунд модель не успела завершить проверку. Попробуйте ещё раз."
+            )
+        return remaining
+
     reviews: list[Review] = []
     revision = ""
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        if reviews and deadline - time.monotonic() < 15:
+            break
         on_stage(Stage(first_stage if attempt == 1 else "revise", attempt))
-        draft = AgentResponse.model_validate(call(
-            api_key=api_key, model=model, system_prompt=SYSTEM_PROMPT,
-            user_prompt=prompt + revision, schema=RESULT_JSON_SCHEMA,
-        ))
+        try:
+            draft = AgentResponse.model_validate(call(
+                api_key=api_key, model=model, system_prompt=SYSTEM_PROMPT,
+                user_prompt=prompt + revision, schema=RESULT_JSON_SCHEMA,
+                timeout=min(32 if small_plan else 75, remaining_time()),
+                max_tokens=2600 if small_plan else 12000,
+            ))
+        except OpenRouterTimeout:
+            if reviews:
+                break
+            raise
         if draft.status == "blocked":
             raise OpenRouterError(draft.blocked_reason or "Агент не смог составить разметку по этим требованиям.")
         if not draft.events:
@@ -138,14 +186,23 @@ def generate_reviewed_result(
         draft = validate_agent_result(draft, catalog, confirmed_reuse)
 
         on_stage(Stage("review", attempt))
-        draft_text = draft.model_dump_json()
-        review = Review.model_validate(call(
-            api_key=api_key, model=review_model, system_prompt=REVIEW_PROMPT,
-            user_prompt=f"{prompt}\n\nЧЕРНОВИК ДЛЯ ПРОВЕРКИ (JSON):\n{draft_text}",
-            schema=Review.model_json_schema(),
-        ))
+        draft_text = draft.model_dump_json(exclude_defaults=True)
+        try:
+            review = Review.model_validate(call(
+                api_key=api_key, model=review_model, system_prompt=REVIEW_PROMPT,
+                user_prompt=f"{prompt}\n\nЧЕРНОВИК ДЛЯ ПРОВЕРКИ (JSON):\n{draft_text}",
+                schema=Review.model_json_schema(),
+                timeout=min(18 if small_plan else 42, remaining_time()),
+                max_tokens=700 if small_plan else 1800,
+            ))
+            remaining_time()
+        except OpenRouterTimeout:
+            if reviews:
+                break
+            raise
         reviews.append(review)
-        on_stage(Stage("passed" if review.passed else "failed", attempt, score=review.score))
+        on_stage(Stage("passed" if review.passed else "failed", attempt, score=review.score,
+                       reason=review.failure_reason))
         if review.passed:
             return draft, reviews
 

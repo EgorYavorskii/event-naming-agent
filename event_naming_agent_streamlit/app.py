@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import time
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -39,7 +38,6 @@ from src.workflow import (
     missing_inputs,
     model_decisions,
     plural,
-    seconds,
     product_label,
     reopened_decision,
     row_status,
@@ -61,7 +59,7 @@ EXAMPLE_BT_TEXT = (
     "При ошибке система показывает сообщение и оставляет пользователя на форме. Бизнес-требования не уточняют, "
     "нужен ли отдельный учёт повторной отправки после ошибки."
 )
-QUESTIONS_MAX_TOKENS = 1500
+QUESTIONS_MAX_TOKENS = 900
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
@@ -138,10 +136,11 @@ def cached_parse(name: str, data: bytes):
 
 
 @st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
-def cached_llm(model: str, system_prompt: str, user_prompt: str, max_tokens: int) -> dict:
+def cached_llm(model: str, system_prompt: str, user_prompt: str, max_tokens: int) -> QuestionsResponse:
     """Одинаковый запрос к модели не отправляется дважды. Ошибки не кэшируются."""
-    return LLM(api_key=API_KEY, model=model, system_prompt=system_prompt, user_prompt=user_prompt,
-               schema=QUESTIONS_JSON_SCHEMA, max_tokens=max_tokens)
+    raw = LLM(api_key=API_KEY, model=model, system_prompt=system_prompt, user_prompt=user_prompt,
+              schema=QUESTIONS_JSON_SCHEMA, max_tokens=max_tokens, timeout=18)
+    return QuestionsResponse.model_validate(raw)
 
 
 def save_answer(question_id: str) -> None:
@@ -194,6 +193,7 @@ def render_attempts(reviews: list[Review]) -> None:
             "Оценка": f"{review.score} из 100",
             "Критических замечаний": len(review.blockers),
             "Итог": verdict,
+            "Причина": review.failure_reason,
         })
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     last = reviews[-1]
@@ -397,8 +397,6 @@ with work_tab:
                 st.error("Не хватает данных: " + ", ".join(missing) + ".", icon=":material/error:")
             elif check_clicked:
                 clear_working_state()
-                timings = {}
-                started = time.perf_counter()
                 try:
                     document = cached_parse(upload["name"], upload["data"])
                 except ValueError as exc:
@@ -409,7 +407,6 @@ with work_tab:
                         "message": "Файл не удалось прочитать. Сохраните его заново как DOCX или PDF и загрузите ещё раз.",
                     }
                 else:
-                    timings["read"] = time.perf_counter() - started
                     requirements = document.requirements
                     report = validate_inputs(document.text, ss.regulation_text, EMBEDDED_CATALOG.dataframe)
                     relevance = assess_document(document.text, requirements, product_value)
@@ -419,13 +416,12 @@ with work_tab:
                     report.warnings.extend(relevance.warnings)
                     ss.parsed = {
                         "fp": fingerprint, "bt": document, "requirements": requirements, "report": report,
-                        "selected": relevance.selected, "skipped": relevance.skipped, "timings": timings,
+                        "selected": relevance.selected, "skipped": relevance.skipped,
                     }
                     if report.ok:
                         with st.status("Агент ищет, что нужно уточнить…", expanded=False) as status:
-                            started = time.perf_counter()
                             try:
-                                raw = cached_llm(
+                                found = cached_llm(
                                     MODEL, SYSTEM_PROMPT,
                                     build_questions_prompt(
                                         feature_value, product_value, numbered_requirements_text(relevance.selected),
@@ -434,7 +430,6 @@ with work_tab:
                                     ),
                                     QUESTIONS_MAX_TOKENS,
                                 )
-                                found = QuestionsResponse.model_validate(raw)
                                 found.questions = filter_questions(found.questions)
                                 ss.questions = found
                                 status.update(label="Требования прочитаны", state="complete")
@@ -444,7 +439,6 @@ with work_tab:
                             except OpenRouterError as exc:
                                 ss.questions_error = str(exc)
                                 status.update(label="Вопросы получить не удалось", state="error")
-                            timings["questions"] = time.perf_counter() - started
                         ss.step = 2
                 st.rerun()
 
@@ -458,12 +452,8 @@ with work_tab:
             ))
             inputs_summary()
             selected, skipped = parsed["selected"], parsed["skipped"]
-            timings = parsed.get("timings", {})
-            timing_text = f" Файл прочитан за {seconds(timings['read'])}" if "read" in timings else ""
-            if "questions" in timings:
-                timing_text += f", вопросы подготовлены за {seconds(timings['questions'])}."
             st.success(
-                f"Документ прочитан: {plural(len(selected), 'пункт', 'пункта', 'пунктов')} для разметки." + timing_text,
+                f"Документ прочитан: {plural(len(selected), 'пункт', 'пункта', 'пунктов')} для разметки.",
                 icon=":material/check_circle:",
             )
             with st.expander(f"Пункты, которые получит агент ({len(selected)})"):
@@ -478,13 +468,12 @@ with work_tab:
                     ss.screenshot_note = note_value
                 st.text_area("Что важно на скриншотах (необязательно)", key="screenshot_note", height=90,
                              on_change=store_input, args=("screenshot_note",))
-                st.caption("Агент не видит изображения. Опишите словами то, чего нет в тексте БТ.")
                 html(ui.example_html("Кнопка «Отправить» становится активной после заполнения всех полей."))
 
             if ss.get("questions_error"):
                 st.warning(
-                    "Вопросы получить не удалось: " + ss.questions_error
-                    + " Можно перейти к черновику — неясные места агент вынесет в риски.",
+                    "Проверка на уточнения не завершилась. " + ss.questions_error
+                    + " Можно продолжить и вернуться к неясным местам на шаге «Риски».",
                     icon=":material/warning:",
                 )
             elif questions is None:
@@ -496,7 +485,7 @@ with work_tab:
                     icon=":material/warning:",
                 )
             elif not question_list:
-                st.success("Уточнений не нужно. Переходите к черновику.", icon=":material/check_circle:")
+                st.success("Уточняющих вопросов нет. Можно сформировать черновик.", icon=":material/check_circle:")
             else:
                 st.markdown(
                     f"**Вопросов: {len(question_list)}, отвечено: {answered}.** Отвечать не обязательно: вопрос "
@@ -626,10 +615,7 @@ with work_tab:
             failure = ss.get("draft_failure")
             if failure and failure["fp"] == fingerprint:
                 last = failure["reviews"][-1]
-                text = (
-                    f"Черновик не прошёл проверку за {len(failure['reviews'])} попытки. Последняя оценка — "
-                    f"{last.score} из 100, нужно от {PASS_SCORE} без критических замечаний. Excel не сформирован."
-                )
+                text = f"Последняя проверка: {last.score} из 100. Причина отказа: {last.failure_reason}. Excel не сформирован."
                 if draft_fresh:
                     text += f" Ниже осталась предыдущая проверенная версия {draft['version']}."
                 st.error(text, icon=":material/error:")
@@ -700,8 +686,7 @@ with work_tab:
                 else:
                     last = revision_failure["reviews"][-1]
                     reason = (
-                        f"обновлённая разметка не прошла повторную проверку: {last.score} из 100, нужно от "
-                        f"{PASS_SCORE} без критических замечаний."
+                        f"повторная проверка дала {last.score} из 100. Причина отказа: {last.failure_reason}."
                     )
                 st.warning(
                     "Решения не применены: " + reason + f" Для скачивания осталась предыдущая проверенная версия "

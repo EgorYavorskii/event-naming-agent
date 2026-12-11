@@ -212,15 +212,7 @@ def _parse_docx(data: bytes) -> ParsedDocument:
     images = [n for n in zipfile.ZipFile(io.BytesIO(data)).namelist() if n.startswith("word/media/")]
     text = "\n".join(block["text"] for block in blocks)
     requirements = _requirements_from_blocks(blocks)
-    warnings = []
-    if images:
-        linked = sum(1 for item in requirements if item.has_image)
-        warnings.append(
-            f"В документе изображений: {len(images)}"
-            + (f"; пунктов со скриншотами: {linked}" if linked else "")
-            + ". Агент читает только текст: если на скриншоте важная деталь, опишите её в поле ниже."
-        )
-    return ParsedDocument(text=text, images=images, warnings=warnings, requirements=requirements)
+    return ParsedDocument(text=text, images=images, requirements=requirements)
 
 
 def _requirements_from_blocks(blocks: list[dict]) -> list[Requirement]:

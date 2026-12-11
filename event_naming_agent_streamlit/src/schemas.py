@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 ALLOWED_ACTIONS = ("view", "click", "select", "submit", "success", "error", "start", "complete")
@@ -26,6 +26,24 @@ class QuestionsResponse(BaseModel):
     status: Literal["ok", "blocked"] = "ok"
     blocked_reason: str = ""
     questions: list[ClarificationQuestion] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_questions(cls, value):
+        if isinstance(value, list):
+            value = {"questions": value}
+        if not isinstance(value, dict):
+            return value
+        if "questions" not in value and value.get("status") != "blocked":
+            raise ValueError("Нет списка вопросов")
+        questions = value.get("questions")
+        if isinstance(questions, list):
+            value = {**value, "questions": [
+                {**question, "id": question.get("id") or f"q{index}"}
+                if isinstance(question, dict) else question
+                for index, question in enumerate(questions, 1)
+            ]}
+        return value
 
 
 class EventDraft(BaseModel):

@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from src.review import REVIEW_PROMPT, generate_reviewed_result
+from src.review import REVIEW_PROMPT, Review, generate_reviewed_result
 from src.prompts import build_risk_revision_prompt
 
 
@@ -18,6 +18,20 @@ FAIL = dict(PASS, coverage=24, feedback=["Уточнить сценарий 1"])
 
 
 class ReviewWorkflowTests(TestCase):
+    def test_perfect_score_with_placeholder_or_real_blocker(self):
+        perfect = dict(PASS, coverage=35)
+        assert Review.model_validate(dict(perfect, blockers=["Нет критических замечаний."])).passed
+        review = Review.model_validate(dict(perfect, blockers=["Пропущена отправка формы."]))
+        assert not review.passed
+        assert "Пропущена отправка формы" in review.failure_reason
+        assert "балл ниже" not in review.failure_reason
+
+    def test_short_plan_stops_retrying_when_budget_is_too_small(self):
+        with patch("src.review.time.monotonic", side_effect=[0, 0, 32, 49, 49]):
+            result, reviews, calls = self.run_workflow([DRAFT, FAIL])
+        assert result is None and len(reviews) == 1
+        assert [call.kwargs["timeout"] for call in calls] == [32, 18]
+
     def run_workflow(self, responses, *, prompt="БТ", product=None):
         with patch("src.openrouter_client.call_openrouter", side_effect=responses) as call:
             result, reviews = generate_reviewed_result(
